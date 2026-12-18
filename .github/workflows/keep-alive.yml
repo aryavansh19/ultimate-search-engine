@@ -1,0 +1,21 @@
+name: Keep LinQ Enrichment Alive
+
+on:
+  schedule:
+    - cron: '3,10,18,25,33,40,48,55 * * * *'
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping Render health endpoint
+        run: |
+          curl -fsS -A "LinQ-KeepAlive/1.0" \
+            --retry 4 \
+            --retry-delay 15 \
+            --retry-all-errors \
+            --max-time 60 \
+            "https://linq-enrichment.onrender.com/health" >/dev/null
+          echo "linq-enrichment healthy (200 OK)"
