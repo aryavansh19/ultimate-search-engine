@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ORIGIN = "https://mcp.trylinq.tech"
 USERS = {f"tester-{i}@example.com": uuid4() for i in (1, 2)}
 A, B = USERS.values()
-SA, SB, DUP, OTHER, GROUP, INVITED = [uuid4() for _ in range(6)]
+SA, SB, DUP, OTHER, GROUP, INVITED, FORMER = [uuid4() for _ in range(7)]
 BA, BB, CA, CB = [uuid4() for _ in range(4)]
 SECRET = secrets.token_urlsafe(32)
 READER, WRITER = secrets.token_hex(26), secrets.token_hex(26)
@@ -65,12 +65,10 @@ async def prepare():
     try:
         if not await db.fetchval("select to_regnamespace('linq_mcp') is not null"):
             await db.execute((ROOT / "tests/connector/schema.sql").read_text())
-            migration = next(
-                (ROOT / "deploy/mcp/supabase/migrations").glob(
-                    "*_linq_oauth_library.sql"
-                )
-            )
-            await db.execute(migration.read_text())
+            for migration in sorted(
+                (ROOT / "deploy/mcp/supabase/migrations").glob("*.sql")
+            ):
+                await db.execute(migration.read_text())
             assert not await db.fetchval("select enabled from linq_mcp.control")
         await db.execute(f"alter role linq_mcp_login login password '{READER}'")
         await db.execute(f"alter role linq_mcp_oauth login password '{WRITER}'")
@@ -83,6 +81,7 @@ async def prepare():
             (OTHER, A),
             (GROUP, A),
             (INVITED, A),
+            (FORMER, A),
         ):
             await db.execute(
                 "insert into public.spaces(id,created_by,name) values($1,$2,$3)",
@@ -99,6 +98,23 @@ async def prepare():
             "insert into public.space_members(space_id,user_id) values($1,$2)", GROUP, B
         )
         await db.execute("insert into public.space_invites values ($1)", INVITED)
+        await db.execute(
+            "insert into public.space_events values ($1, 'member_left')", FORMER
+        )
+        hidden = uuid4()
+        await db.execute(
+            """insert into public.bookmarks(id,user_id,created_by,space_id,title,url)
+               values($1,$2,$2,$3,'REDACT','https://example.org/hidden')""",
+            hidden,
+            A,
+            SA,
+        )
+        await db.execute(
+            "insert into public.space_bookmark_user_states values($1,$2,$3,true)",
+            A,
+            SA,
+            hidden,
+        )
         for user, space, book, coll, label in (
             (A, SA, BA, CA, "Alpha"),
             (B, SB, BB, CB, "Beta"),
@@ -126,6 +142,7 @@ async def prepare():
             (OTHER, A, False),
             (GROUP, A, False),
             (INVITED, A, False),
+            (FORMER, A, False),
             (SA, B, False),
             (SA, A, True),
             (DUP, A, False),
@@ -137,7 +154,9 @@ async def prepare():
                 A,
                 author,
                 space,
-                "Second private save" if space == DUP else "REDACT",
+                {DUP: "Second private save", OTHER: "Custom private save"}.get(
+                    space, "REDACT"
+                ),
                 trash,
             )
         for role in ("anon", "authenticated", "service_role"):
@@ -161,6 +180,11 @@ async def control(action):
     try:
         if action in ("on", "off"):
             await db.execute("update linq_mcp.control set enabled=$1", action == "on")
+        if action == "legacy":
+            await db.execute(
+                "update linq_mcp.grants set consent_version='library-v1' where user_id=$1 and client_id='linq-claude'",
+                A,
+            )
         if action == "share":
             await db.execute(
                 "insert into public.space_members(space_id,user_id) values($1,$2)",
@@ -255,8 +279,8 @@ def signin(c, cid, email, cancel=False, password=False):
             "/connect", headers=headers, data={"action": "cancel", "csrf": csrf}
         )
         assert rejected.status_code == 403
-    assert post("allow", csrf="invalid").status_code == 403
-    assert post("allow").status_code == 400
+    assert post("allow_private", csrf="invalid").status_code == 403
+    assert post("allow_private").status_code == 400
     if cancel:
         assert "access_denied" in post("cancel").headers["location"]
         return
@@ -272,7 +296,9 @@ def signin(c, cid, email, cancel=False, password=False):
         consent.status_code
     )
     assert consent.headers["referrer-policy"] == "same-origin"
-    approved = post("allow")
+    assert "custom spaces" in consent.text
+    assert post("allow").status_code == 400
+    approved = post("allow_private")
     assert approved.status_code == 303, approved.status_code
     assert approved.headers["referrer-policy"] == "no-referrer"
     url = approved.headers["location"]
@@ -334,14 +360,20 @@ def suite():
         )
         signin(c, chat, first, cancel=True)
         a = signin(c, chat, first)
+        second_install = signin(c, chat, first, password=True)
         b = signin(c, chat, second)
         other = signin(c, claude, first, password=True)
+        asyncio.run(control("legacy"))
         print(
             "Two accounts, two clients, OTP/password, consent, cancellation, PKCE and single-use codes passed"
         )
     with client() as c:
+        legacy = rpc(c, other, "list_bookmarks").json()["result"]["structuredContent"]
+        assert legacy["total_count"] == 2 and all(
+            "Custom" not in item["title"] for item in legacy["items"]
+        )
         for t, own, foreign, book, coll, otherbook, othercoll, count in (
-            (a, "Alpha", "Beta", BA, CA, BB, CB, 2),
+            (a, "Alpha", "Beta", BA, CA, BB, CB, 3),
             (b, "Beta", "Alpha", BB, CB, BA, CA, 1),
         ):
             assert len(rpc(c, t).json()["result"]["tools"]) == 5
@@ -353,7 +385,21 @@ def suite():
                 assert not result.get("isError"), (name, result["content"][0]["text"])
                 return result["structuredContent"]
 
+            page = call("list_bookmarks", limit=1)
+            assert page["total_count"] == count
+            if page["has_more"]:
+                assert (
+                    call("list_bookmarks", cursor=page["next_cursor"])["total_count"]
+                    == count
+                )
             assert len(call("list_bookmarks")["items"]) == count
+            assert call("list_bookmarks", starred=True)["total_count"] == 1
+            assert call("search_bookmarks", query=foreign)["total_count"] == 0
+            assert call("list_collections")["total_count"] == 1
+            assert call("get_collection", collection_id=str(coll))["total_count"] == 1
+            assert call("search_bookmarks", query="Custom")["total_count"] == int(
+                t == a
+            )
             assert call("get_bookmark", bookmark_id=str(book))["title"] == own
             assert call("search_bookmarks", query=own)["items"][0]["id"] == str(book)
             assert not call("search_bookmarks", query=foreign)["items"]
@@ -371,6 +417,15 @@ def suite():
         assert rpc(c, b, "list_bookmarks", limit=1, cursor=cursor).json()["result"][
             "isError"
         ]
+        assert rpc(c, second_install, "list_bookmarks", limit=1, cursor=cursor).json()[
+            "result"
+        ]["isError"]
+        assert (
+            rpc(c, second_install, "list_bookmarks").json()["result"][
+                "structuredContent"
+            ]["total_count"]
+            == 3
+        )
         print(
             "All five tools passed after restart, including cross-user ID and cursor rejection"
         )
@@ -395,6 +450,14 @@ def suite():
         )
         assert rpc(c, a).status_code == 401
         assert rpc(c, b).status_code == 200 and rpc(c, other).status_code == 200
+        assert rpc(c, second_install).status_code == 200
+        sibling = c.post(
+            "/token", data=dict(body, refresh_token=second_install["refresh_token"])
+        )
+        assert sibling.status_code == 200 and rpc(c, sibling.json()).status_code == 200
+        print(
+            "Independent ChatGPT grants, scoped totals, private spaces and refresh passed"
+        )
         asyncio.run(control("off"))
         assert rpc(c, b).status_code == 401
         asyncio.run(control("on"))

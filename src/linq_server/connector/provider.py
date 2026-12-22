@@ -111,30 +111,28 @@ class Provider:
     async def exchange_authorization_code(self, client, authorization_code):
         access, refresh = pair()
         async with self.pool.acquire() as db, db.transaction():
-            subject = await db.fetchval(
+            code = await db.fetchrow(
                 """delete from linq_mcp.codes
-                   where code_hash=$1 and client_id=$2 and expires_at>now() returning user_id""",
+                   where code_hash=$1 and client_id=$2 and expires_at>now() returning user_id,consent_version""",
                 digest(authorization_code.code),
                 client.client_id,
             )
-            if not subject or not await db.fetchval(
-                "select linq_mcp.bind_personal($1)", subject
+            if not code or not await db.fetchval(
+                "select linq_mcp.bind_personal($1)", code["user_id"]
             ):
                 raise TokenError(error="invalid_grant")
+            # Multiple installations can share a public client ID. Only the
+            # exchanging connection owns this token pair and its refresh chain.
             await db.execute(
-                """update linq_mcp.grants set revoked_at=now()
-                   where user_id=$1 and client_id=$2 and revoked_at is null""",
-                subject,
-                client.client_id,
-            )
-            await db.execute(
-                """insert into linq_mcp.grants(grant_id,user_id,client_id,access_hash,refresh_hash)
-                   values($1,$2,$3,$4,$5)""",
+                """insert into linq_mcp.grants(
+                       grant_id,user_id,client_id,access_hash,refresh_hash,consent_version)
+                   values($1,$2,$3,$4,$5,$6)""",
                 uuid4(),
-                subject,
+                code["user_id"],
                 client.client_id,
                 digest(access),
                 digest(refresh),
+                code["consent_version"],
             )
         return credentials(access, refresh)
 
@@ -148,7 +146,7 @@ class Provider:
         return await self.pool.fetchrow(
             """select client_id,user_id,grant_id,expires_at,access_expiry
                from linq_mcp.grants where revoked_at is null and expires_at>now()
-               and consent_version='library-v1' and permission='library.read' and """
+               and consent_version in ('library-v1','private-v2') and permission='library.read' and """
             + condition
             + " and (select enabled from linq_mcp.control)",
             digest(token),

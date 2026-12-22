@@ -77,10 +77,15 @@ async def bind(conn: asyncpg.Connection, principal: Principal) -> bool:
 
 
 LIST_COLLECTIONS = """
-    select id, name, lower(name) as sort_name from linq_mcp.collections
-    where created_at <= $1 and ($2::text is null or starts_with(lower(name),lower($2)))
-      and ($3::text is null or (lower(name), id) > ($3, $4::uuid))
-    order by lower(name), id limit $5
+    with matches as materialized (
+        select id, name, lower(name) as sort_name from linq_mcp.collections
+        where created_at <= $1 and ($2::text is null or starts_with(lower(name),lower($2)))
+    ), page as (
+        select * from matches where $3::text is null or (sort_name, id) > ($3, $4::uuid)
+        order by sort_name, id limit $5
+    )
+    select page.*, totals.total_count from (select count(*) as total_count from matches) totals
+    left join page on true order by sort_name, id
 """
 
 LIST_BOOKMARKS = """
@@ -101,10 +106,15 @@ LIST_BOOKMARKS = """
                     and to_tsvector('simple', title) @@ plainto_tsquery('simple', $6) then 2
                when strpos(host, lower($6)) > 0 then 1 else 0 end as score
         from candidates c where ($7::text is null or host = $7)
+    ), matches as materialized (
+        select id, title, url, saved_at, starred, score from ranked where $6 is null or score > 0
+    ), page as (
+        select * from matches
+        where $8::integer is null or (score, saved_at, id) < ($8, $9::timestamptz, $10::uuid)
+        order by score desc, saved_at desc, id desc limit $11
     )
-    select id, title, url, saved_at, starred, score from ranked where ($6 is null or score > 0)
-      and ($8::integer is null or (score, saved_at, id) < ($8, $9::timestamptz, $10::uuid))
-    order by score desc, saved_at desc, id desc limit $11
+    select page.*, totals.total_count from (select count(*) as total_count from matches) totals
+    left join page on true order by score desc, saved_at desc, id desc
 """
 
 
@@ -183,6 +193,10 @@ async def read(conn, cipher, principal, name, args):
             args.limit + 1,
         )
 
+    # The left join preserves the filtered total even when a cursor is past the last row.
+    extra["total_count"] = rows[0]["total_count"]
+    if rows[0]["id"] is None:
+        rows = []
     items = []
     size = 0
     for row in rows[: args.limit]:

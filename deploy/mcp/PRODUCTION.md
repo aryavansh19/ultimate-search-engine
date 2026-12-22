@@ -27,8 +27,8 @@ and `library.read`. Keep redirects exact and check the issuer in both directions
    and fail closed. The connector does not create accounts or retain passwords,
    OTP values, or Supabase sessions. It ends only the session used to sign in.
 3. Check the displayed account and the assistant requesting access. Approve
-   read access or cancel. Sign in again to choose **Disconnect**. The token
-   revocation endpoint is also available to both clients.
+   read access or cancel. Sign in again to disconnect all connections for
+   this assistant. The revocation endpoint revokes only the presented grant.
 4. Try finding a starred link, opening its details, listing recent saves,
    listing collections, then opening one collection. Disconnect and verify
    that subsequent access prompts for approval. Previously returned results
@@ -37,21 +37,28 @@ and `library.read`. Keep redirects exact and check the issuer in both directions
 ## Operating boundaries
 
 Each read requires a live grant, the matching user and client, and the global
-switch. A user can have multiple personal spaces created at different times.
-All must be named Personal, created and solely owned by the authenticated user,
-with no invitation records or other members. Only bookmarks with the same owner,
-author, and approved space are returned. The service excludes trash, notes,
-shared content and unsynced data. A membership trigger blocks a mapped space
-permanently if another member joins. It updates only the private mapping.
-A second connection for the same user and assistant replaces the old grant.
+switch. Each installation has an independent grant. Old approvals remain
+limited to Personal. A new approval includes eligible named private spaces.
+The user must be the creator and sole owner, with no other members, invitations,
+invite links or recorded membership changes. A membership trigger permanently
+blocks a mapped space if another member joins. The views recheck these rules
+on reads. Bookmarks must match the user as both owner and author. Hidden saves,
+trash, notes, shared content and unsynced data are excluded.
+
+Paged results include total_count for all matches before the cursor and limit.
+Each request counts and reads the same visible rows. Newer saves are excluded
+by the cursor timestamp. Deletions and changes in access can reduce later totals.
 Access lasts at most ten minutes, refresh is single-use, and reapproval is
 required within 90 days. Refresh and authorization codes are stored as hashes.
 
 ## Deployment
 
-- Apply the standalone migration in `supabase/migrations/` once after verifying
+- Apply pending files from `supabase/migrations/` once in timestamp order after verifying
   the production project. Do not apply the local staging migrations or seed.
-  Keep this schema outside the Data API. The migration creates non-login
+  Upgrade existing deployments with only the independent connections migration
+  before switching the connector revision. Never recreate the old unique index
+  while multiple grants exist. To pause, use the emergency switch below.
+  Keep this schema outside the Data API. The initial migration creates non-login
   roles and a disabled switch. Provision distinct login credentials for
   `linq_mcp_login` and `linq_mcp_oauth` in a secret manager. Check their
   effective privileges and TLS connections before activation.

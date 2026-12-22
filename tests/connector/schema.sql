@@ -16,6 +16,10 @@ create table public.space_members(
 );
 create table public.space_invites(space_id uuid);
 create table public.space_invitations(space_id uuid);
+create table public.space_events(space_id uuid, event_type text);
+create table public.space_bookmark_user_states(
+    user_id uuid, space_id uuid, bookmark_id uuid, is_hidden boolean
+);
 create table public.bookmarks(
     id uuid primary key, user_id uuid, created_by uuid, space_id uuid, title text, url text,
     created_at timestamp default now(), starred bool default false, is_trashed bool default false,

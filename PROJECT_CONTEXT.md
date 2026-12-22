@@ -101,3 +101,12 @@ The exact Origin and CSRF checks remain mandatory. The connector suite
 covers the policies and rejected origins. A loopback Edge test exercised
 both clients through cancellation and consent with simulated Supabase
 sign-in. Real email delivery and account linking need a user sign-in.
+
+## Independent MCP connections
+
+The connector now issues an independent grant per authorization and keeps
+older consent limited to Personal. New approvals cover eligible private
+spaces. See deploy/mcp/PRODUCTION.md for migration and revocation behavior.
+The five tools retain their inputs. Paged outputs include total_count.
+Local PostgreSQL and Edge tests use simulated sign-in. Verify live client
+connections separately. The enrichment branch needs no changes.

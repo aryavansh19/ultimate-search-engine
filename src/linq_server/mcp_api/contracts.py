@@ -112,6 +112,7 @@ class Detail(Bookmark):
 
 
 class ResultPage(Contract):
+    total_count: int = Field(ge=0, description="All visible matches before pagination.")
     has_more: bool
     next_cursor: str | None
 
@@ -141,21 +142,21 @@ TOOLS = {
     "get_bookmark": (
         BookmarkID,
         Detail,
-        "Read a saved bookmark and its personal collections by bookmark ID.",
+        "Read a saved bookmark and its private collections by bookmark ID.",
     ),
     "list_bookmarks": (
         Browse,
         BookmarksPage,
-        "Browse recent personal bookmarks, optionally filtered, newest first.",
+        "Browse recent private bookmarks, optionally filtered, newest first.",
     ),
     "list_collections": (
         Collections,
         CollectionsPage,
-        "Browse personal collections alphabetically or by name prefix.",
+        "Browse private collections alphabetically or by name prefix.",
     ),
     "get_collection": (
         CollectionID,
         Contents,
-        "Read a personal collection by ID with its newest bookmarks first.",
+        "Read a private collection by ID with its newest bookmarks first.",
     ),
 }

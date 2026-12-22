@@ -99,12 +99,13 @@ def form(flow, csrf, message="", email=""):
             else ""
         )
         body = f"""{account}<p>{name} can read titles, links, dates, stars and collections from
-        your private Personal spaces in LinQ. It cannot edit saves or read your notes, trash or shared spaces.</p>
-        <p>Access lasts up to 90 days. Connecting replaces any previous {name} connection.
-        To revoke access, return here through {name} and choose Disconnect.
-        Previous conversations may retain results.</p>
-        <button name="action" value="allow">Allow read access</button>
-        <button name="action" value="disconnect">Disconnect {name}</button>"""
+        all eligible private LinQ spaces you created and own alone, including custom spaces.
+        Spaces with invitations or a history of sharing are excluded.
+        Access is read-only and excludes notes, hidden saves and trash.</p>
+        <p>This connection lasts up to 90 days. Your other connections stay active.
+        You can disconnect all {name} connections here. Previous conversations may retain results.</p>
+        <button name="action" value="allow_private">Allow read access</button>
+        <button name="action" value="disconnect">Disconnect all {name} connections</button>"""
     return page(
         f"Connect {name} to LinQ?",
         f"""<p role="status">{html.escape(message)}</p>
@@ -235,7 +236,7 @@ async def connect(request):
             key,
         )
         return form(flow, csrf, email=email) if flow else expired()
-    if action not in ("allow", "disconnect") or not flow["user_id"]:
+    if action not in ("allow_private", "disconnect") or not flow["user_id"]:
         return expired()
     async with db.acquire() as conn, conn.transaction():
         flow = await conn.fetchrow(
@@ -260,18 +261,18 @@ async def connect(request):
             )
             return page(
                 "Disconnected",
-                "<p>Access has been revoked. You may close this tab.</p>",
+                "<p>All connections for this assistant have been revoked. You may close this tab.</p>",
             )
         if not await conn.fetchval("select linq_mcp.bind_personal($1)", subject):
             return page(
-                "No eligible personal space",
-                "<p>Check your synced personal space in LinQ or contact support.</p>",
+                "No eligible private space",
+                "<p>Check your private spaces in LinQ or contact support.</p>",
                 403,
             )
         code = secrets.token_urlsafe(40)
         await conn.execute(
-            """insert into linq_mcp.codes (code_hash,user_id,client_id,challenge)
-               values ($1,$2,$3,$4)""",
+            """insert into linq_mcp.codes (code_hash,user_id,client_id,challenge,consent_version)
+               values($1,$2,$3,$4,'private-v2')""",
             digest(code),
             subject,
             client,
