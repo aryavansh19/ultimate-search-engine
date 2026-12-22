@@ -1,0 +1,6 @@
+# Expose only the disposable test connector. No wildcard reaches a local service.
+ingress:
+  - hostname: mcp.trylinq.tech
+    path: '^/(mcp|authorize|connect|token|revoke|\.well-known/oauth-authorization-server|\.well-known/oauth-protected-resource/mcp)$'
+    service: http://127.0.0.1:55493
+  - service: http_status:404

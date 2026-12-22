@@ -45,3 +45,33 @@ revocation, paging and mixed mocked enrichment requests. No live deployment,
 database setup or account linking was performed. Before real users, verify
 the issuer and consent integration, grant lifecycle, permanent removal of
 shared mappings, sync parity, gateway limits, live client behavior and load.
+
+## 2026-12-22 — Isolated MCP staging
+
+The `codex/linq-mcp-staging` worktree is based on the MCP branch at `85c8847`.
+See [the staging guide](deploy/mcp/staging/README.md). The staging entry point
+uses the official MCP OAuth SDK with pre-registered public clients, Supabase
+Auth email codes, explicit consent and separate, single-worker opaque tokens.
+The Docker lab uses a local-only mail catcher, a synthetic account and 10,000
+example saves. Local credentials and service state must stay outside Git.
+The private view expands each collection's member list once per query.
+
+Both client registrations passed the full local OAuth flow including cancellation,
+PKCE, token rotation and revocation. The official MCP client also completed all
+five tools against the running HTTP endpoint. No hosted client connection or
+production database access is implied by those checks. Keep this staging entry
+point separate from the existing Render enrichment application.
+
+## 2026-12-22 — Named MCP test endpoint
+
+The `codex/linq-mcp-domain` branch includes the staging source above and
+the isolated `https://mcp.trylinq.tech/mcp` endpoint. See the
+[tunnel runbook](deploy/mcp/staging/README.md#named-https-tunnel). The worker
+binds to 127.0.0.1:55493. The separate loopback worker remains on 55492.
+Both use the same sample library. The LinQWebsite branch `codex/linq-mcp-page`
+has a static examples page at `/mcp` without sign-in or server calls.
+
+Both test registrations passed discovery, consent, the five SDK tool calls
+and revocation through the HTTPS tunnel. The test left zero active grants
+and zero Auth sessions. Actual ChatGPT and Claude UI connections, production
+data access and general availability remain outside this verification.

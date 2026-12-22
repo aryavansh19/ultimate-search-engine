@@ -68,14 +68,20 @@ where c.created_at is not null;
 -- Sync writes both CSV lists. A stale or malformed reference on either side
 -- cannot resurrect a removed relationship. Both rows must independently qualify.
 create view linq_mcp.memberships with (security_barrier = true) as
+with links as materialized (
+    select distinct c.id, member.bookmark
+    from linq_mcp.active_library a
+    join public.collections c on c.user_id = a.user_id and c.space_id = a.space_id
+    cross join lateral unnest(string_to_array(lower(c.content_ids), ',')) member(bookmark)
+    where c.created_at is not null
+)
 select b.id as bookmark_id, c.id as collection_id
 from linq_mcp.active_library a
 join public.bookmarks b on b.user_id = a.user_id and b.space_id = a.space_id
-join public.collections c on c.user_id = a.user_id and c.space_id = a.space_id
+join links c on c.bookmark = b.id::text
 where b.created_by = a.user_id and b.is_trashed is false
-  and b.created_at is not null and c.created_at is not null
-  and c.id::text = any(string_to_array(lower(b.collection_ids), ','))
-  and b.id::text = any(string_to_array(lower(c.content_ids), ','));
+  and b.created_at is not null
+  and c.id::text = any(string_to_array(lower(b.collection_ids), ','));
 
 grant select on linq_mcp.active_library, linq_mcp.bookmarks,
     linq_mcp.collections, linq_mcp.memberships to linq_mcp_login;
