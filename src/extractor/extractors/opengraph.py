@@ -125,6 +125,11 @@ def _medium_feed_url(canonical_url: str) -> str | None:
     return None
 
 
+def _extract_reddit_post_id(url: str) -> str | None:
+    match = re.search(r"/comments/([a-z0-9]+)/?", urlparse(url).path, re.I)
+    return match.group(1) if match else None
+
+
 def _looks_blocked(html: str, title: str | None) -> bool:
     if title and title.strip().lower().strip(" .|-") in _JUNK_TITLES:
         return True
@@ -141,6 +146,16 @@ class OpenGraphExtractor(Extractor):
         notes: list[str] = []
 
         if target.platform is Platform.REDDIT:
+            post_id = _extract_reddit_post_id(target.canonical_url)
+            if post_id:
+                monid_fields = self._fetch_monid_reddit_fields(post_id)
+                if monid_fields:
+                    envelope = target.envelope(self.tier, **monid_fields)
+                    envelope.tier = self.tier
+                    envelope.extractor_note = "monid reddit"
+                    if envelope.media_kind is MediaKind.UNKNOWN:
+                        envelope.media_kind = MediaKind.TEXT
+                    return envelope
             envelope = self._from_reddit_json(target)
             if envelope:
                 notes.append("reddit .json")
@@ -514,6 +529,54 @@ class OpenGraphExtractor(Extractor):
         envelope = target.envelope(self.tier, **fields)
         return envelope if envelope.is_usable() else None
 
+    def _fetch_monid_reddit_fields(self, post_id: str) -> dict[str, Any]:
+        """Fetch structured Reddit post data (including full body) via Monid's free sft endpoint."""
+        api_key = os.getenv("MONID_API_KEY", "").strip()
+        if not api_key or not post_id:
+            return {}
+        clean_id = post_id.removeprefix("t3_")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                response = client.post(
+                    "https://api.monid.ai/v1/run",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "provider": "sft",
+                        "endpoint": "/free/reddit/post",
+                        "input": {"post": clean_id},
+                    },
+                )
+            if response.status_code != 200:
+                return {}
+            data = (response.json() or {}).get("output") or {}
+            if not isinstance(data, dict):
+                return {}
+            author_obj = data.get("author")
+            author = to_str(author_obj.get("handle")) if isinstance(author_obj, dict) else to_str(author_obj)
+            sub = to_str(data.get("subreddit"))
+            title = clean_text(to_str(data.get("title")))
+            body = clean_text(to_str(data.get("text")))
+            fields: dict[str, Any] = {
+                "title": title,
+                "author": author,
+                "article_text": body,
+                "thumbnail_url": to_str(data.get("thumbnailUrl")),
+                "like_count": to_int(data.get("likes")),
+                "comment_count": to_int(data.get("comments")),
+                "published_at": to_datetime(data.get("postedAt")),
+            }
+            if sub:
+                fields["platform_tags"] = [sub.lower()]
+            parts = [p for p in [f"Reddit post in r/{sub}" if sub else None, f"by u/{author}" if author else None, title] if p]
+            if parts:
+                fields["caption"] = " — ".join(parts)
+            return {k: v for k, v in fields.items() if v not in (None, "", [])}
+        except Exception:
+            return {}
+
     def _fetch_via_zenrows(self, url: str) -> str:
         """Fetch anti-bot-protected pages (e.g. Reddit) via ZenRows when free tiers are blocked."""
         api_key = os.getenv("ZENROWS_API_KEY", "").strip()
@@ -641,6 +704,8 @@ class OpenGraphExtractor(Extractor):
                 sh_author = _attr("author")
                 sh_sub = _attr("subreddit-prefixed-name")
                 sh_href = _attr("content-href")
+                sh_permalink = _attr("permalink") or ""
+                sh_post_id = _attr("id") or _extract_reddit_post_id(sh_permalink)
                 if sh_title:
                     fields["title"] = sh_title
                 if sh_author:
@@ -650,6 +715,11 @@ class OpenGraphExtractor(Extractor):
                 parts = [p for p in [f"Reddit post in {sh_sub}" if sh_sub else None, f"by u/{sh_author}" if sh_author else None, sh_title] if p]
                 if parts:
                     fields["caption"] = " — ".join(parts) if sh_title else " ".join(parts)
+                # Upgrade /s/ links with Monid's free structured post body once ID is resolved.
+                if sh_post_id:
+                    monid_fields = self._fetch_monid_reddit_fields(sh_post_id)
+                    if monid_fields:
+                        fields.update(monid_fields)
 
         if article:
             fields["article_text"] = article
