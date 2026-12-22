@@ -67,7 +67,7 @@ _INSTAGRAM_EMBED_UA = (
 # fact that the URL needs a better tier. Verified live: a Reddit post fetched
 # server-side returns 200 with an 8 KB shell whose only metadata is `<title>Reddit`.
 _JUNK_TITLES = {
-    "reddit", "instagram", "tiktok", "tiktok - make your day", "x", "twitter", "linkedin", "facebook",
+    "reddit", "reddit - the heart of the internet", "instagram", "tiktok", "tiktok - make your day", "x", "twitter", "linkedin", "facebook",
     "youtube", "login", "log in", "sign in", "just a moment", "just a moment...",
     "access denied", "attention required!", "are you a robot?", "robot check",
     "security check", "page not found", "error", "forbidden", "captcha",
@@ -591,7 +591,8 @@ class OpenGraphExtractor(Extractor):
             html_zenrows = self._fetch_via_zenrows(target.canonical_url)
             if html_zenrows:
                 meta_zenrows = parse_meta(html_zenrows, base_url=target.canonical_url)
-                if not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title"))):
+                has_shreddit_post = "<shreddit-post" in html_zenrows.lower()
+                if has_shreddit_post or not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title"))):
                     html = html_zenrows
                     final_url = target.canonical_url
                     meta = meta_zenrows
@@ -626,6 +627,29 @@ class OpenGraphExtractor(Extractor):
                     fields["title"] = reader_data["title"]
                 if not fields.get("caption") and reader_data.get("caption"):
                     fields["caption"] = reader_data["caption"]
+
+        if target.platform is Platform.REDDIT and html and "<shreddit-post" in html.lower():
+            from html import unescape as _unescape
+
+            sh_match = re.search(r"<shreddit-post\b([^>]*)>", html, re.I | re.S)
+            if sh_match:
+                attrs = sh_match.group(1)
+                def _attr(name: str) -> str | None:
+                    m = re.search(rf'{name}="([^"]+)"', attrs, re.I)
+                    return clean_text(_unescape(m.group(1))) if m else None
+                sh_title = _attr("post-title")
+                sh_author = _attr("author")
+                sh_sub = _attr("subreddit-prefixed-name")
+                sh_href = _attr("content-href")
+                if sh_title:
+                    fields["title"] = sh_title
+                if sh_author:
+                    fields["author"] = sh_author
+                if sh_href and sh_href.startswith(("http://", "https://")) and "reddit.com" not in sh_href:
+                    fields["media_url"] = sh_href
+                parts = [p for p in [f"Reddit post in {sh_sub}" if sh_sub else None, f"by u/{sh_author}" if sh_author else None, sh_title] if p]
+                if parts:
+                    fields["caption"] = " — ".join(parts) if sh_title else " ".join(parts)
 
         if article:
             fields["article_text"] = article
