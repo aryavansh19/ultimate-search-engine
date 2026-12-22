@@ -29,3 +29,19 @@ Python compilation and whitespace checks passed. No live user session, paid mode
 invocation, live database change, or deployed
 Render verification is part of these checks. The current checkout is isolated from the
 older local backend checkout and its independent worktree.
+
+## 2026-12-22 — Optional LinQ MCP backend
+
+Branch `codex/linq-mcp` starts at `deploy/render` commit `4809f57`. Only the
+lowercase `/mcp` route is supported. See [the pilot guide](deploy/mcp/README.md).
+The opt-in build uses `requirements-mcp.txt` and `src/linq_server/mcp_api/`.
+Existing Render settings and the default requirements file are unchanged.
+The MCP flag is off by default. The SQL is a manual staging prerequisite
+with a separate database read switch that also defaults off.
+
+Local checks cover the default suite in both environments, the five tool
+contracts, OAuth access-token validation, disposable Postgres isolation,
+revocation, paging and mixed mocked enrichment requests. No live deployment,
+database setup or account linking was performed. Before real users, verify
+the issuer and consent integration, grant lifecycle, permanent removal of
+shared mappings, sync parity, gateway limits, live client behavior and load.

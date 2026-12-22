@@ -262,3 +262,15 @@ async def embed(request: EmbedRequest, http: Request) -> EmbedResponse:
     return EmbedResponse(
         model=result.model, dim=result.dim, vectors=result.vectors, cached=cached
     )
+
+
+# Render's normal build does not install the optional SDK. A missing pilot
+# dependency or invalid configuration must never prevent enrichment startup.
+if os.getenv("LINQ_MCP_ENABLED") == "1":
+    try:
+        from .mcp_api.identity import Settings
+        from .mcp_api.server import install
+
+        install(app, Settings.from_env())
+    except Exception as exc:  # noqa: BLE001 - keep the optional pilot fail-closed
+        log.error("MCP disabled category=%s", type(exc).__name__)
