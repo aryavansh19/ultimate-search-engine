@@ -17,26 +17,46 @@ from .provider import CLIENTS, callback_for, digest
 COOKIE = "__Host-linq-flow"
 
 
-def page(title, body="", status=200):
+def page(title, body="", status=200, *, client=None):
+    title = html.escape(title)
+    pair = ""
+    if client:
+        icon = "claude.ico" if client == "Claude" else "openai.png"
+        pair = f"""
+        <span class="bridge">
+          <svg viewBox="0 0 24 24"><path d="M9 15l6-6M7.5 10.5 5 13a4.24 4.24 0 0 0 6 6l2.5-2.5m-3-9L13 5a4.24 4.24 0 0 1 6 6l-2.5 2.5"/></svg>
+        </span>
+        <span class="partner"><img src="/connect/assets/{icon}" width="32" height="32" alt=""></span>"""
+    cancel = (
+        '<button form="connection" name="action" value="cancel" formnovalidate>Cancel</button>'
+        if client
+        else "<span>LinQ</span>"
+    )
+    if not body and status >= 400:
+        body = "<p>Return to your assistant and start the connection again.</p>"
     return HTMLResponse(
         f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{html.escape(title)} · LinQ</title>
-<style>
-*{{box-sizing:border-box}}
-body{{margin:0;color:#182034;background:#f2f6fd;font:16px/1.55 system-ui,sans-serif}}
-main{{max-width:29rem;margin:8vh auto;padding:1.5rem}}
-h1{{letter-spacing:-.04em;font-size:2rem;line-height:1.15}}
-b{{color:#1b58be}}p{{overflow-wrap:anywhere}}a{{color:#174ca6}}
-label{{font-weight:600}}input,button{{display:block;width:100%;font:inherit;
-border-radius:.8rem;border:1px solid #7e8ba3;padding:.8rem;margin:.55rem 0}}
-input{{background:white}}button{{cursor:pointer;background:#1654bf;color:white;
-border-color:transparent;font-weight:600}}button[value=cancel]{{color:inherit;background:transparent}}
-:focus-visible{{outline:3px solid #935c02;outline-offset:3px}}
-</style></head><body><main><b>LinQ</b><h1>{html.escape(title)}</h1>{body}
-<p><small><a href="https://trylinq.tech/privacy/">Privacy policy</a> ·
-<a href="https://trylinq.tech/support/">Support</a></small></p></main></body></html>""",
+<title>{title} · LinQ</title>
+<link rel="icon" href="/connect/assets/linq-icon.png">
+<link rel="stylesheet" href="/connect/assets/connect.css">
+</head><body>
+<main>
+  <div class="content">
+    <div class="identity" aria-hidden="true">
+      <img class="logo" src="/connect/assets/linq-icon.png" width="52" height="52" alt="">{pair}
+    </div>
+    <h1>{title}</h1>{body}
+  </div>
+  <footer>{cancel}
+    <nav aria-label="LinQ resources">
+      <a href="https://trylinq.tech/privacy/" target="_blank" rel="noopener noreferrer">Privacy policy</a>
+      <a href="https://trylinq.tech/support/" target="_blank" rel="noopener noreferrer">Support</a>
+    </nav>
+  </footer>
+</main>
+</body></html>""",
         status_code=status,
     )
 
@@ -71,47 +91,76 @@ def expired():
     return page("Connection expired", "<p>Start again from your assistant.</p>", 400)
 
 
-def form(flow, csrf, message="", email=""):
-    name = CLIENTS[flow["client_id"]][0]
+def form(flow, csrf, message="", email="", *, password_mode=False):
+    name = html.escape(CLIENTS[flow["client_id"]][0])
+    address = html.escape(email, quote=True)
+    email_field = f"""
+        <label for="email">LinQ email</label>
+        <div class="field">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/>
+            <path d="m4 7 7 5a1.8 1.8 0 0 0 2 0l7-5"/></svg>
+          <input id="email" type="email" name="email" value="{address}" autocomplete="email"
+            required maxlength="254" placeholder="you@example.com">
+        </div>"""
     if flow["email_hash"] is None:
-        body = """<p>Use your existing LinQ email. For Apple Hide My Email, enter the relay address shown in LinQ.</p>
-        <label for="email">LinQ email</label>
-        <input id="email" type="email" autocomplete="email" name="email" required maxlength="254">
-        <button name="action" value="send">Send a sign-in code</button>
-        <details><summary>Use your LinQ password instead</summary>
-        <label for="password">Password</label>
-        <input type="password" id="password" name="password" autocomplete="current-password" maxlength="256">
-        <button name="action" value="password">Sign in</button></details>"""
+        title = f"Connect {name} to LinQ"
+        intro = f"Sign in to review {name}’s request for read-only access to your bookmarks."
+        body = f"""<details class="help">
+          <summary>Using Apple?</summary>
+          <p>If you chose Hide My Email, use the relay address shown in LinQ.</p>
+        </details>{email_field}"""
+        if password_mode:
+            body += """
+            <label for="password">Password</label>
+            <input id="password" type="password" name="password" autocomplete="current-password"
+                placeholder="Your LinQ password" maxlength="256" required>
+            <button name="action" value="password">Sign in</button>
+            <button class="secondary" name="action" value="show_code" formnovalidate>Use a sign-in code instead</button>"""
+        else:
+            body += """
+            <button name="action" value="send">Send a sign-in code
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
+            </button>
+            <button class="secondary" name="action" value="show_password" formnovalidate>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 14a5.5 5.5 0 1 0-4-4l-7 7v4h4v-3h3v-2z"/>
+                <circle cx="16" cy="8" r="1"/></svg>
+              Use a password instead
+            </button>"""
     elif flow["user_id"] is None:
-        body = f"""<p>If that address is registered, check your inbox. Enter the code here only.
-        Never share it with an assistant.</p>
-        <label for="email">LinQ email</label>
-        <input id="email" type="email" name="email" value="{html.escape(email, quote=True)}"
-          autocomplete="email" required maxlength="254">
+        title = "Check your email"
+        intro = "If your email is registered with LinQ, you’ll receive a sign-in code."
+        body = f"""{email_field}
         <label for="code">One-time code</label>
         <input id="code" name="code" inputmode="numeric" autocomplete="one-time-code"
-          pattern="[0-9]{{6,10}}" required>
+          aria-describedby="code-help" maxlength="10" pattern="[0-9]{{6,10}}" required>
+        <p id="code-help">Never share this code with {name} or anyone else.</p>
         <button name="action" value="verify">Verify email</button>"""
     else:
-        account = (
-            f"<p>Signed in as <strong>{html.escape(email)}</strong></p>"
-            if email
-            else ""
+        title = f"Allow {name} to read your bookmarks?"
+        intro = (
+            f"Signed in as <strong>{address}</strong>" if email else "Signed in to LinQ"
         )
-        body = f"""{account}<p>{name} can read titles, links, dates, stars and collections from
-        all eligible private LinQ spaces you created and own alone, including custom spaces.
-        Spaces with invitations or a history of sharing are excluded.
-        Access is read-only and excludes notes, hidden saves and trash.</p>
-        <p>This connection lasts up to 90 days. Your other connections stay active.
-        You can disconnect all {name} connections here. Previous conversations may retain results.</p>
+        body = f"""
+        <div class="permissions">
+          <h2>Read-only access for up to 90 days</h2>
+          <p>{name} can read titles, links, dates, stars and collections in eligible private spaces
+          you created and own alone, including custom spaces.</p>
+          <p>Notes, hidden saves, trash and spaces with invitations or a history of sharing stay private.</p>
+        </div>
         <button name="action" value="allow_private">Allow read access</button>
-        <button name="action" value="disconnect">Disconnect all {name} connections</button>"""
+        <details class="manage"><summary>Manage existing connections</summary>
+          <p>Your other connections stay active. Disconnecting ends all {name} connections.
+          Previous conversations may retain results.</p>
+          <button name="action" value="disconnect">Disconnect all {name} connections</button>
+        </details>"""
+    notice = f'<p role="alert">{html.escape(message)}</p>' if message else ""
     return page(
-        f"Connect {name} to LinQ?",
-        f"""<p role="status">{html.escape(message)}</p>
-        <form method="post" action="/connect">
-        <input type="hidden" name="csrf" value="{csrf}">{body}
-        <button name="action" value="cancel" formnovalidate>Cancel</button></form>""",
+        title,
+        f"""<p class="intro">{intro}</p>
+        <form id="connection" method="post" action="/connect">
+          <input type="hidden" name="csrf" value="{csrf}">{notice}{body}
+        </form>""",
+        client=name,
     )
 
 
@@ -170,10 +219,24 @@ async def connect(request):
         await db.execute("delete from linq_mcp.pending where handle=$1", key)
         return finish(flow, error="access_denied")
     email = str(fields.get("email", "")).strip().lower()
+    if (
+        action in ("show_password", "show_code")
+        and flow["email_hash"] is None
+        and not flow["user_id"]
+    ):
+        return form(
+            flow, csrf, email=email[:254], password_mode=action == "show_password"
+        )
     fingerprint = keyed(state, "email:" + email)
     if action in ("send", "password", "verify") and not flow["user_id"]:
         if len(email) > 254 or not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-            return form(flow, csrf, "Check your email address.")
+            return form(
+                flow,
+                csrf,
+                "Check your email address.",
+                email[:254],
+                password_mode=action == "password",
+            )
         if action == "send" and flow["email_hash"] is None:
             if not await allowed(db, fingerprint, 1, 60) or not await allowed(
                 db, keyed(state, "mail"), 12, 60
@@ -205,7 +268,13 @@ async def connect(request):
             ):
                 return form(flow, csrf, "Check the email address and code.", email)
         elif not password or len(password) > 256 or flow["email_hash"] is not None:
-            return form(flow, csrf, "Check the sign-in method.")
+            return form(
+                flow,
+                csrf,
+                "Check the sign-in method.",
+                email,
+                password_mode=action == "password",
+            )
         if not await allowed(db, keyed(state, "attempts:" + email), 6, 300):
             return page("Too many attempts", "<p>Try again in five minutes.</p>", 429)
         claimed = await db.fetchval(
@@ -227,6 +296,7 @@ async def connect(request):
                 csrf,
                 "Sign-in failed. Check your credentials or sign-in method.",
                 email,
+                password_mode=action == "password",
             )
         flow = await db.fetchrow(
             """update linq_mcp.pending set user_id=$1,email_hash=$2 where handle=$3 and user_id is null

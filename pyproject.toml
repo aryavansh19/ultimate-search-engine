@@ -30,3 +30,6 @@ linkmemory-share = "api.share:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"linq_server.connector" = ["assets/*"]

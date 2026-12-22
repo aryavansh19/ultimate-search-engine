@@ -280,6 +280,20 @@ def signin(c, cid, email, cancel=False, password=False, callback=None):
     assert response.headers["referrer-policy"] == "no-referrer"
     form = c.get("/connect")
     assert form.headers["referrer-policy"] == "same-origin"
+    assert "Connect " + CLIENTS[cid][0] + " to LinQ" in form.text
+    assert 'value="show_password"' in form.text and 'type="password"' not in form.text
+    assert "<script" not in form.text and "/connect/assets/connect.css" in form.text
+    policy = form.headers["content-security-policy"]
+    assert "style-src 'self'" in policy and "'unsafe-inline'" not in policy
+    for asset in (
+        "connect.css",
+        "meadow.webp",
+        "linq-icon.png",
+        "geist.woff2",
+        "openai.png",
+        "claude.ico",
+    ):
+        assert c.get("/connect/assets/" + asset).status_code == 200
     csrf = re.search('name="csrf" value="([^"]+)"', form.text)[1]
 
     def post(action, **kw):
@@ -304,6 +318,12 @@ def signin(c, cid, email, cancel=False, password=False, callback=None):
         assert args["iss"] == [ORIGIN + "/"]
         return
     if password:
+        reflected = post("show_password", email='"><script>alert(1)</script>')
+        assert "<script>" not in reflected.text and "&lt;script&gt;" in reflected.text
+        switch = post("show_password", email=email)
+        assert 'type="password"' in switch.text and f'value="{email}"' in switch.text
+        assert 'type="password"' not in post("show_code", email=email).text
+        assert 'type="password"' in post("show_password", email=email).text
         consent = post("password", email=email, password=SECRET)
     else:
         prompt = post("send", email=email)

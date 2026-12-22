@@ -11,6 +11,7 @@ import re
 import ssl
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import asyncpg
@@ -26,6 +27,7 @@ from mcp.server.transport_security import (
 )
 from pydantic import AnyHttpUrl
 from starlette.responses import JSONResponse, Response
+from starlette.staticfiles import StaticFiles
 
 from ..mcp_api.identity import METADATA, PERMISSION, Settings
 from ..mcp_api.server import Gateway, metadata, server
@@ -175,6 +177,11 @@ def build(conf, origin, auth_transport=None):
 
     app.add_route("/mcp", Transport(), methods=["POST"])
     app.add_route("/connect", connect, methods=["GET", "POST"])
+    app.mount(
+        "/connect/assets",
+        StaticFiles(directory=Path(__file__).with_name("assets")),
+        name="connect-assets",
+    )
     for route in create_auth_routes(
         provider,
         issuer,
@@ -288,7 +295,10 @@ def build(conf, origin, auth_transport=None):
         )
         response.headers["x-content-type-options"] = "nosniff"
         response.headers["content-security-policy"] = (
-            "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+            "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'"
+            if request.url.path == "/connect"
+            else "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
         )
         return response
 

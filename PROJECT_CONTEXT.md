@@ -119,3 +119,12 @@ migration order. Pending flows and codes bind the exact native callback.
 Codex CLI 0.153.4 completed local OAuth and discovered all five tools with
 synthetic sign-in. The three-client isolation suite covers callback changes,
 issuers, token rotation and revocation. No iOS or enrichment changes.
+
+## MCP browser sign-in
+
+The standalone connector serves the sign-in and permission screens from
+`src/linq_server/connector/consent.py` at `/connect`. Its stylesheet, Geist font,
+meadow background and client icons are local to `/connect/assets`. Start a
+connection from a supported client to preview it. A direct visit without
+a pending flow shows the expired screen. The local PostgreSQL isolation suite
+and Edge browser checks use synthetic accounts and simulated Supabase Auth.
