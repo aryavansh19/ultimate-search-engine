@@ -20,6 +20,7 @@ tier 3 is for.
 from __future__ import annotations
 
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
@@ -127,7 +128,7 @@ def _medium_feed_url(canonical_url: str) -> str | None:
 def _looks_blocked(html: str, title: str | None) -> bool:
     if title and title.strip().lower().strip(" .|-") in _JUNK_TITLES:
         return True
-    lowered = html[:20_000].lower()
+    lowered = html.lower()
     return any(marker in lowered for marker in _BLOCK_MARKERS)
 
 
@@ -513,6 +514,24 @@ class OpenGraphExtractor(Extractor):
         envelope = target.envelope(self.tier, **fields)
         return envelope if envelope.is_usable() else None
 
+    def _fetch_via_zenrows(self, url: str) -> str:
+        """Fetch anti-bot-protected pages (e.g. Reddit) via ZenRows when free tiers are blocked."""
+        api_key = os.getenv("ZENROWS_API_KEY", "").strip()
+        if not api_key:
+            return ""
+        try:
+            assert_public_url(url)
+            with httpx.Client(timeout=35.0) as client:
+                response = client.get(
+                    "https://api.zenrows.com/v1/",
+                    params={"url": url, "apikey": api_key, "mode": "auto"},
+                )
+            if response.status_code == 200 and response.text:
+                return response.text[:_MAX_BYTES]
+        except Exception:
+            pass
+        return ""
+
     # -------------------------------------------------------------------- HTML
     def _from_html(self, target: ExtractionTarget) -> dict[str, Any]:
         try:
@@ -559,12 +578,26 @@ class OpenGraphExtractor(Extractor):
         # Stage 2 anti-bot rescue: Stealth headless reader proxy with DOM wait selector
         if blocked:
             reader_data = self._from_reader_proxy(target.canonical_url)
-            if reader_data and reader_data.get("article_text"):
+            reader_text = (reader_data or {}).get("article_text") or ""
+            if reader_data and reader_text and not _looks_blocked(reader_text, to_str(reader_data.get("title"))):
                 return {
                     "title": reader_data.get("title"),
                     "caption": reader_data.get("caption"),
-                    "article_text": reader_data.get("article_text"),
+                    "article_text": reader_text,
                 }
+
+        # Stage 3 anti-bot rescue: ZenRows (only runs when all free tiers are blocked)
+        if blocked:
+            html_zenrows = self._fetch_via_zenrows(target.canonical_url)
+            if html_zenrows:
+                meta_zenrows = parse_meta(html_zenrows, base_url=target.canonical_url)
+                if not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title"))):
+                    html = html_zenrows
+                    final_url = target.canonical_url
+                    meta = meta_zenrows
+                    blocked = False
+
+        if blocked:
             return {}
 
         fields: dict[str, Any] = {
