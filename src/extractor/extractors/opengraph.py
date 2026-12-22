@@ -23,7 +23,7 @@ import json
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -66,7 +66,7 @@ _INSTAGRAM_EMBED_UA = (
 # fact that the URL needs a better tier. Verified live: a Reddit post fetched
 # server-side returns 200 with an 8 KB shell whose only metadata is `<title>Reddit`.
 _JUNK_TITLES = {
-    "reddit", "instagram", "tiktok", "x", "twitter", "linkedin", "facebook",
+    "reddit", "instagram", "tiktok", "tiktok - make your day", "x", "twitter", "linkedin", "facebook",
     "youtube", "login", "log in", "sign in", "just a moment", "just a moment...",
     "access denied", "attention required!", "are you a robot?", "robot check",
     "security check", "page not found", "error", "forbidden", "captcha",
@@ -81,6 +81,8 @@ _BLOCK_MARKERS = (
     "px-captcha",
     "please enable javascript and cookies",
     "checking if the site connection is secure",
+    "you've been blocked by network security",
+    "or use your developer token",
 )
 
 
@@ -176,15 +178,48 @@ class OpenGraphExtractor(Extractor):
         return envelope
 
     # ------------------------------------------------------------------ oEmbed
+    def _resolve_reddit_short_url(self, url: str) -> str:
+        """Resolve Reddit mobile share links (`/r/.../s/...`) to their canonical post URL.
+
+        Reddit's oEmbed endpoint rejects unresolved `/s/` URLs with HTTP 400, and
+        bare `reddit.com` `/s/` links can take two hops (`reddit.com` -> `www.reddit.com` -> `/comments/`).
+        """
+        if "/s/" not in urlparse(url).path:
+            return url
+        try:
+            headers = {"User-Agent": "LinQ-Bookmark-App/1.0"}
+            current = url
+            with httpx.Client(follow_redirects=False, timeout=self.config.http_timeout) as client:
+                for _ in range(5):
+                    if "/s/" not in urlparse(current).path:
+                        break
+                    response = client.head(current, headers=headers)
+                    if response.status_code not in (301, 302, 303, 307, 308):
+                        response = client.get(current, headers=headers)
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    nxt = urljoin(current, location).split("?", 1)[0]
+                    assert_public_url(nxt)
+                    current = nxt
+            return current
+        except Exception:
+            return url
+
     def _from_oembed(self, target: ExtractionTarget) -> dict[str, Any]:
         endpoint = _OEMBED_ENDPOINTS.get(target.platform)
         if not endpoint:
             return {}
+        oembed_url = (
+            self._resolve_reddit_short_url(target.canonical_url)
+            if target.platform is Platform.REDDIT
+            else target.canonical_url
+        )
         try:
             client = get_shared_client()
             response = client.get(
                 endpoint,
-                params={"url": target.canonical_url, "format": "json"},
+                params={"url": oembed_url, "format": "json"},
                 headers={"User-Agent": self.config.user_agent},
                 timeout=self.config.http_timeout,
             )
