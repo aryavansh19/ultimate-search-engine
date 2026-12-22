@@ -9,8 +9,18 @@ and its credentials must never be used in this deployment.
 
 Use the HTTPS origin advertised by the service and append `/mcp`, in lowercase.
 The example page at `https://trylinq.tech/mcp` is separate from the server.
-Use OAuth with a pre-registered public client, no client secret, PKCE S256,
-and `library.read`. Keep redirects exact and check the issuer in both directions.
+Use OAuth with a public client, no client secret, PKCE S256 and `library.read`.
+Check the issuer and match the callback selected for each authorization.
+
+In Codex, add `linq-bookmark` under Settings → MCP servers. Select Streamable
+HTTP, use `https://mcp.trylinq.tech/mcp`, leave tokens and headers empty,
+save and select Authenticate. Keep the default callback settings. Codex uses
+its [official public client metadata](https://chatgpt.com/oauth/codex/client.json).
+The connector pins that client ID and accepts only HTTP loopback callbacks
+on 127.0.0.1 or localhost with an explicit port and the exact `/callback` path.
+It does not fetch user-supplied metadata or enable open registration.
+
+For ChatGPT and Claude, use the following pre-registered clients.
 
 | Client | Client ID | Redirect |
 | --- | --- | --- |
@@ -55,8 +65,8 @@ required within 90 days. Refresh and authorization codes are stored as hashes.
 
 - Apply pending files from `supabase/migrations/` once in timestamp order after verifying
   the production project. Do not apply the local staging migrations or seed.
-  Upgrade existing deployments with only the independent connections migration
-  before switching the connector revision. Never recreate the old unique index
+  Apply the Codex callback migration after independent connections and before
+  deploying the Codex revision. Never recreate the old unique index
   while multiple grants exist. To pause, use the emergency switch below.
   Keep this schema outside the Data API. The initial migration creates non-login
   roles and a disabled switch. Provision distinct login credentials for
@@ -88,6 +98,6 @@ Map only `127.0.0.1:55495` to port 5432. Set a fresh POSTGRES_PASSWORD in the
 ignored `.venv/connector-lab.env` file and start with that env file.
 With `PYTHONPATH=src` run `python tests/connector/check_isolation.py`.
 The script uses real PostgreSQL and simulated Auth responses. It exercises two
-accounts and two registrations, including the emergency switch, revocation,
+accounts and three registrations, including the emergency switch, revocation,
 cross-account ID and cursor rejection, OTP and password consent, and restart.
 It never connects to the production database or follows assistant callbacks.

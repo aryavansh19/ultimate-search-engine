@@ -12,7 +12,7 @@ from uuid import UUID
 import httpx
 from starlette.responses import HTMLResponse, RedirectResponse
 
-from .provider import CLIENTS, digest
+from .provider import CLIENTS, callback_for, digest
 
 COOKIE = "__Host-linq-flow"
 
@@ -59,7 +59,7 @@ async def allowed(pool, bucket, count, seconds):
 
 
 def finish(flow, **params):
-    url = CLIENTS[flow["client_id"]][1]
+    url = callback_for(flow)
     reply = RedirectResponse(
         url + "?" + urlencode(dict(params, state=flow["state"])), 303
     )
@@ -271,11 +271,12 @@ async def connect(request):
             )
         code = secrets.token_urlsafe(40)
         await conn.execute(
-            """insert into linq_mcp.codes (code_hash,user_id,client_id,challenge,consent_version)
-               values($1,$2,$3,$4,'private-v2')""",
+            """insert into linq_mcp.codes (code_hash,user_id,client_id,challenge,consent_version,redirect_uri)
+               values($1,$2,$3,$4,'private-v2',$5)""",
             digest(code),
             subject,
             client,
             flow["challenge"],
+            flow["redirect_uri"],
         )
         return finish(flow, code=code)

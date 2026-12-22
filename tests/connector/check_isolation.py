@@ -17,7 +17,7 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
 from linq_server.connector.app import PROJECT, build
-from linq_server.connector.provider import CLIENTS
+from linq_server.connector.provider import CLIENTS, CODEX_ID
 
 ROOT = Path(__file__).resolve().parents[2]
 ORIGIN = "https://mcp.trylinq.tech"
@@ -229,14 +229,14 @@ def auth(request):
     )
 
 
-def signin(c, cid, email, cancel=False, password=False):
+def signin(c, cid, email, cancel=False, password=False, callback=None):
     verifier = secrets.token_urlsafe(48)
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
         .decode()
         .rstrip("=")
     )
-    callback = CLIENTS[cid][1]
+    callback = callback or CLIENTS[cid][1]
     params = {
         "client_id": cid,
         "response_type": "code",
@@ -259,6 +259,21 @@ def signin(c, cid, email, cancel=False, password=False):
         ).status_code
         == 400
     )
+    if cid == CODEX_ID:
+        for invalid in (
+            "http://127.0.0.1:65536/callback",
+            "http://127.0.0.1:8123/other",
+            "http://localhost:8123/callback?extra=1",
+            "http://localhost.example.org:8123/callback",
+            "http://127.0.0.1:8123/sub/../callback",
+        ):
+            rejected = c.get("/authorize", params=dict(params, redirect_uri=invalid))
+            assert rejected.status_code == 400 and "location" not in rejected.headers
+        unknown = c.get(
+            "/authorize",
+            params=dict(params, client_id="https://example.org/client.json"),
+        )
+        assert unknown.status_code == 400 and "location" not in unknown.headers
     response = c.get("/authorize", params=params)
     assert response.headers.get("location") == ORIGIN + "/connect", response.status_code
     assert "secure" in response.headers["set-cookie"].lower()
@@ -282,7 +297,11 @@ def signin(c, cid, email, cancel=False, password=False):
     assert post("allow_private", csrf="invalid").status_code == 403
     assert post("allow_private").status_code == 400
     if cancel:
-        assert "access_denied" in post("cancel").headers["location"]
+        location = post("cancel").headers["location"]
+        assert location.partition("?")[0] == callback
+        args = parse_qs(urlsplit(location).query)
+        assert args["state"] == [params["state"]] and args["error"] == ["access_denied"]
+        assert args["iss"] == [ORIGIN + "/"]
         return
     if password:
         consent = post("password", email=email, password=SECRET)
@@ -317,6 +336,15 @@ def signin(c, cid, email, cancel=False, password=False):
         "code_verifier": verifier,
     }
     assert c.post("/token", data=dict(body, code_verifier="z" * 64)).status_code == 400
+    if cid == CODEX_ID:
+        for invalid in (
+            "http://127.0.0.1:5556/callback",
+            "http://localhost:5555/callback",
+        ):
+            assert (
+                c.post("/token", data=dict(body, redirect_uri=invalid)).status_code
+                == 400
+            )
     result = c.post("/token", data=body)
     assert result.status_code == 200, result.status_code
     assert c.post("/token", data=body).status_code == 400
@@ -341,7 +369,7 @@ def rpc(c, token, name=None, **kwargs):
 
 
 def suite():
-    chat, claude = CLIENTS
+    chat, claude = "linq-chatgpt", "linq-claude"
     first, second = USERS
 
     def client():
@@ -358,6 +386,16 @@ def suite():
             c.get("/.well-known/oauth-authorization-server").json()["issuer"]
             == ORIGIN + "/"
         )
+        metadata = c.get("/.well-known/oauth-authorization-server").json()
+        assert metadata["client_id_metadata_document_supported"]
+        assert metadata["authorization_response_iss_parameter_supported"]
+        assert "registration_endpoint" not in metadata
+        signin(
+            c, CODEX_ID, first, cancel=True, callback="http://localhost:53120/callback"
+        )
+        desktop = signin(
+            c, CODEX_ID, first, password=True, callback="http://127.0.0.1:5555/callback"
+        )
         signin(c, chat, first, cancel=True)
         a = signin(c, chat, first)
         second_install = signin(c, chat, first, password=True)
@@ -365,14 +403,26 @@ def suite():
         other = signin(c, claude, first, password=True)
         asyncio.run(control("legacy"))
         print(
-            "Two accounts, two clients, OTP/password, consent, cancellation, PKCE and single-use codes passed"
+            "Two accounts, three clients, OTP/password, consent, cancellation, PKCE and single-use codes passed"
         )
     with client() as c:
+        refresh = {
+            "grant_type": "refresh_token",
+            "refresh_token": desktop["refresh_token"],
+        }
+        assert c.post("/token", data=dict(refresh, client_id=chat)).status_code == 400
+        new = c.post("/token", data=dict(refresh, client_id=CODEX_ID))
+        assert new.status_code == 200 and rpc(c, desktop).status_code == 401
+        desktop = new.json()
+        print(
+            "Codex discovery, cancellation, callback binding, issuer and refresh passed"
+        )
         legacy = rpc(c, other, "list_bookmarks").json()["result"]["structuredContent"]
         assert legacy["total_count"] == 2 and all(
             "Custom" not in item["title"] for item in legacy["items"]
         )
         for t, own, foreign, book, coll, otherbook, othercoll, count in (
+            (desktop, "Alpha", "Beta", BA, CA, BB, CB, 3),
             (a, "Alpha", "Beta", BA, CA, BB, CB, 3),
             (b, "Beta", "Alpha", BB, CB, BA, CA, 1),
         ):
@@ -398,7 +448,7 @@ def suite():
             assert call("list_collections")["total_count"] == 1
             assert call("get_collection", collection_id=str(coll))["total_count"] == 1
             assert call("search_bookmarks", query="Custom")["total_count"] == int(
-                t == a
+                own == "Alpha"
             )
             assert call("get_bookmark", bookmark_id=str(book))["title"] == own
             assert call("search_bookmarks", query=own)["items"][0]["id"] == str(book)
@@ -451,6 +501,15 @@ def suite():
         assert rpc(c, a).status_code == 401
         assert rpc(c, b).status_code == 200 and rpc(c, other).status_code == 200
         assert rpc(c, second_install).status_code == 200
+        assert rpc(c, desktop).status_code == 200
+        assert (
+            c.post(
+                "/revoke",
+                data={"client_id": CODEX_ID, "token": desktop["refresh_token"]},
+            ).status_code
+            == 200
+        )
+        assert rpc(c, desktop).status_code == 401 and rpc(c, other).status_code == 200
         sibling = c.post(
             "/token", data=dict(body, refresh_token=second_install["refresh_token"])
         )

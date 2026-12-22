@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import secrets
 import time
 from uuid import uuid4
@@ -16,17 +17,49 @@ from mcp.server.auth.provider import (
     RefreshToken,
     TokenError,
 )
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import (
+    InvalidRedirectUriError,
+    OAuthClientInformationFull,
+    OAuthToken,
+)
 
 from ..mcp_api.identity import PERMISSION, Principal
 
+# Pin the OpenAI metadata document and its registered loopback hosts. No
+# client-supplied URL is fetched. Only the port can vary within a callback.
+CODEX_ID = "https://chatgpt.com/oauth/codex/client.json"
+CODEX_REDIRECTS = ("http://127.0.0.1/callback", "http://localhost/callback")
 CLIENTS = {
+    CODEX_ID: ("Codex", CODEX_REDIRECTS[0]),
     "linq-chatgpt": (
         "ChatGPT",
         "https://chatgpt.com/connector_platform_oauth_redirect",
     ),
     "linq-claude": ("Claude", "https://claude.ai/api/mcp/auth_callback"),
 }
+
+
+def codex_callback(uri: str) -> bool:
+    match = re.fullmatch(
+        r"http://(127\.0\.0\.1|localhost):([1-9][0-9]{0,4})/callback", uri
+    )
+    return bool(match and int(match[2]) <= 65535)
+
+
+class CodexClient(OAuthClientInformationFull):
+    def validate_redirect_uri(self, redirect_uri):
+        if not codex_callback(str(redirect_uri)):
+            raise InvalidRedirectUriError("Expected a Codex loopback callback")
+        return redirect_uri
+
+
+def callback_for(row) -> str:
+    if row["client_id"] != CODEX_ID:
+        return CLIENTS[row["client_id"]][1]
+    uri = row["redirect_uri"]
+    if not uri or not codex_callback(uri):
+        raise ValueError("Missing or invalid Codex callback")
+    return uri
 
 
 def digest(token: str) -> bytes:
@@ -56,10 +89,12 @@ class Provider:
         if client_id not in CLIENTS:
             return None
         name, callback = CLIENTS[client_id]
-        return OAuthClientInformationFull(
+        native = client_id == CODEX_ID
+        model = CodexClient if native else OAuthClientInformationFull
+        return model(
             client_id=client_id,
             client_name=name,
-            redirect_uris=[callback],
+            redirect_uris=list(CODEX_REDIRECTS) if native else [callback],
             token_endpoint_auth_method="none",
             scope=PERMISSION,
             grant_types=["authorization_code", "refresh_token"],
@@ -71,7 +106,11 @@ class Provider:
             params.resource not in (None, self.settings.resource)
             or (params.scopes and params.scopes != [PERMISSION])
             or not params.redirect_uri_provided_explicitly
-            or str(params.redirect_uri) != CLIENTS[client.client_id][1]
+            or (
+                not codex_callback(str(params.redirect_uri))
+                if client.client_id == CODEX_ID
+                else str(params.redirect_uri) != CLIENTS[client.client_id][1]
+            )
             or not params.state
             or len(params.state) > 1024
             or len(params.code_challenge) != 43
@@ -79,12 +118,13 @@ class Provider:
             raise AuthorizeError(error="invalid_request")
         handle = secrets.token_urlsafe(32)
         await self.pool.execute(
-            """insert into linq_mcp.pending(handle, client_id, state, challenge)
-               values($1,$2,$3,$4)""",
+            """insert into linq_mcp.pending(handle, client_id, state, challenge, redirect_uri)
+               values($1,$2,$3,$4,$5)""",
             digest(handle),
             client.client_id,
             params.state,
             params.code_challenge,
+            str(params.redirect_uri) if client.client_id == CODEX_ID else None,
         )
         return self.settings.origin + "/connect?flow=" + handle
 
@@ -104,7 +144,7 @@ class Provider:
             resource=self.settings.resource,
             code_challenge=row["challenge"],
             expires_at=row["expires_at"].timestamp(),
-            redirect_uri=CLIENTS[client.client_id][1],
+            redirect_uri=callback_for(row),
             redirect_uri_provided_explicitly=True,
         )
 

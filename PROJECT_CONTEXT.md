@@ -110,3 +110,12 @@ spaces. See deploy/mcp/PRODUCTION.md for migration and revocation behavior.
 The five tools retain their inputs. Paged outputs include total_count.
 Local PostgreSQL and Edge tests use simulated sign-in. Verify live client
 connections separately. The enrichment branch needs no changes.
+
+## Codex desktop sign-in
+
+The standalone connector allows the pinned Codex metadata client alongside
+the two existing web clients. See deploy/mcp/PRODUCTION.md for setup and
+migration order. Pending flows and codes bind the exact native callback.
+Codex CLI 0.153.4 completed local OAuth and discovered all five tools with
+synthetic sign-in. The three-client isolation suite covers callback changes,
+issuers, token rotation and revocation. No iOS or enrichment changes.

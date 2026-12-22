@@ -30,7 +30,7 @@ from starlette.responses import JSONResponse, Response
 from ..mcp_api.identity import METADATA, PERMISSION, Settings
 from ..mcp_api.server import Gateway, metadata, server
 from .consent import COOKIE, allowed, connect, keyed
-from .provider import CLIENTS, Provider
+from .provider import CLIENTS, CODEX_ID, Provider, codex_callback
 
 PROJECT = "btkfngukyxpqijlxrbhm"
 log = logging.getLogger("linq.connector")
@@ -151,6 +151,7 @@ def build(conf, origin, auth_transport=None):
     )
     oauth_meta.update(
         authorization_response_iss_parameter_supported=True,
+        client_id_metadata_document_supported=True,
         token_endpoint_auth_methods_supported=["none"],
         revocation_endpoint_auth_methods_supported=["none"],
     )
@@ -208,6 +209,16 @@ def build(conf, origin, auth_transport=None):
                 if any(len(v) > 1 for v in params.values()):
                     return Response(status_code=400)
                 values = {k: v[0] for k, v in params.items()}
+            # Match the original input before the SDK normalizes URL components.
+            if (
+                values.get("client_id") == CODEX_ID
+                and (
+                    path == "/authorize"
+                    or (path == "/token" and "redirect_uri" in values)
+                )
+                and not codex_callback(values.get("redirect_uri", ""))
+            ):
+                return JSONResponse({"error": "invalid_request"}, 400)
             if values.get("resource", settings.resource) != settings.resource:
                 return JSONResponse({"error": "invalid_target"}, 400)
             if path == "/authorize" and values.get("code_challenge_method") != "S256":
@@ -245,9 +256,14 @@ def build(conf, origin, auth_transport=None):
                 secure=True,
                 path="/",
             )
-        elif redirect and redirect.split("?", 1)[0] in [
-            dest for _, dest in CLIENTS.values()
-        ]:
+        elif redirect and (
+            codex_callback(redirect.partition("?")[0])
+            or any(
+                redirect.partition("?")[0] == dest
+                for key, (_, dest) in CLIENTS.items()
+                if key != CODEX_ID
+            )
+        ):
             response.headers["location"] = (
                 redirect
                 + ("&" if "?" in redirect else "?")
