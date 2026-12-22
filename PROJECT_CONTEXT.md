@@ -90,3 +90,14 @@ An isolated PostgreSQL test verified the five tools with two accounts and both
 client registrations, including access denial across users and after sharing,
 revocation, and restart. Supabase sign-in responses in that test were simulated.
 Live sign-in and hosted client consent need their own verification.
+
+## Browser login origin
+
+The production MCP service uses https://mcp.trylinq.tech/mcp on its own
+Render service. Edge sent a null Origin on form submission when the login
+page used no-referrer. The connector now sets same-origin on successful
+/connect pages and keeps no-referrer on redirects and all other routes.
+The exact Origin and CSRF checks remain mandatory. The connector suite
+covers the policies and rejected origins. A loopback Edge test exercised
+both clients through cancellation and consent with simulated Supabase
+sign-in. Real email delivery and account linking need a user sign-in.

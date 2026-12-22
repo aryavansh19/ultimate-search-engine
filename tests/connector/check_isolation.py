@@ -238,7 +238,10 @@ def signin(c, cid, email, cancel=False, password=False):
     response = c.get("/authorize", params=params)
     assert response.headers.get("location") == ORIGIN + "/connect", response.status_code
     assert "secure" in response.headers["set-cookie"].lower()
-    csrf = re.search('name="csrf" value="([^"]+)"', c.get("/connect").text)[1]
+    assert response.headers["referrer-policy"] == "no-referrer"
+    form = c.get("/connect")
+    assert form.headers["referrer-policy"] == "same-origin"
+    csrf = re.search('name="csrf" value="([^"]+)"', form.text)[1]
 
     def post(action, **kw):
         return c.post(
@@ -247,6 +250,11 @@ def signin(c, cid, email, cancel=False, password=False):
             data={"action": action, "csrf": csrf, **kw},
         )
 
+    for headers in ({}, {"origin": "null"}, {"origin": "https://example.org"}):
+        rejected = c.post(
+            "/connect", headers=headers, data={"action": "cancel", "csrf": csrf}
+        )
+        assert rejected.status_code == 403
     assert post("allow", csrf="invalid").status_code == 403
     assert post("allow").status_code == 400
     if cancel:
@@ -255,14 +263,18 @@ def signin(c, cid, email, cancel=False, password=False):
     if password:
         consent = post("password", email=email, password=SECRET)
     else:
-        assert "One-time code" in post("send", email=email).text
+        prompt = post("send", email=email)
+        assert prompt.headers["referrer-policy"] == "same-origin"
+        assert "One-time code" in prompt.text
         assert "Sign-in failed" in post("verify", email=email, code="000000").text
         consent = post("verify", email=email, code="12345678")
     assert "Allow read access" in consent.text and SECRET not in consent.text, (
         consent.status_code
     )
+    assert consent.headers["referrer-policy"] == "same-origin"
     approved = post("allow")
     assert approved.status_code == 303, approved.status_code
+    assert approved.headers["referrer-policy"] == "no-referrer"
     url = approved.headers["location"]
     args = parse_qs(urlsplit(url).query)
     assert (
