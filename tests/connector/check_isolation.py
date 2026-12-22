@@ -1,0 +1,404 @@
+"""Integration checks for a labeled, disposable loopback container. No hosted credentials."""
+
+import asyncio
+import base64
+import hashlib
+import json
+import re
+import secrets
+import subprocess
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+import asyncpg
+import httpx
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+
+from linq_server.connector.app import PROJECT, build
+from linq_server.connector.provider import CLIENTS
+
+ROOT = Path(__file__).resolve().parents[2]
+ORIGIN = "https://mcp.trylinq.tech"
+USERS = {f"tester-{i}@example.com": uuid4() for i in (1, 2)}
+A, B = USERS.values()
+SA, SB, DUP, OTHER, GROUP, INVITED = [uuid4() for _ in range(6)]
+BA, BB, CA, CB = [uuid4() for _ in range(4)]
+SECRET = secrets.token_urlsafe(32)
+READER, WRITER = secrets.token_hex(26), secrets.token_hex(26)
+CONF = {
+    "reader": f"postgresql://linq_mcp_login:{READER}@127.0.0.1:55495/postgres",
+    "writer": f"postgresql://linq_mcp_oauth:{WRITER}@127.0.0.1:55495/postgres",
+    "key": Fernet.generate_key().decode(),
+    "publishable": "fixture",
+}
+
+
+async def local_db():
+    label = await asyncio.to_thread(
+        subprocess.check_output,
+        [
+            "docker",
+            "inspect",
+            "-f",
+            '{{index .Config.Labels "linq.disposable"}}',
+            "linq-mcp-connector-test",
+        ],
+        text=True,
+    )
+    if label.strip() != "connector-integration":
+        raise RuntimeError("Disposable database required")
+    password = (ROOT / ".venv/connector-lab.env").read_text().strip().split("=", 1)[1]
+    return await asyncpg.connect(
+        host="127.0.0.1",
+        port=55495,
+        database="postgres",
+        user="postgres",
+        password=password,
+        ssl=False,
+    )
+
+
+async def prepare():
+    db = await local_db()
+    try:
+        if not await db.fetchval("select to_regnamespace('linq_mcp') is not null"):
+            await db.execute((ROOT / "tests/connector/schema.sql").read_text())
+            migration = next(
+                (ROOT / "deploy/mcp/supabase/migrations").glob(
+                    "*_linq_oauth_library.sql"
+                )
+            )
+            await db.execute(migration.read_text())
+            assert not await db.fetchval("select enabled from linq_mcp.control")
+        await db.execute(f"alter role linq_mcp_login login password '{READER}'")
+        await db.execute(f"alter role linq_mcp_oauth login password '{WRITER}'")
+        await db.execute("update linq_mcp.control set enabled=true")
+        await db.execute("insert into auth.users(id) values($1),($2)", A, B)
+        for space, owner in (
+            (SA, A),
+            (SB, B),
+            (DUP, A),
+            (OTHER, A),
+            (GROUP, A),
+            (INVITED, A),
+        ):
+            await db.execute(
+                "insert into public.spaces(id,created_by,name) values($1,$2,$3)",
+                space,
+                owner,
+                "Team" if space == OTHER else "Personal",
+            )
+            await db.execute(
+                "insert into public.space_members(space_id,user_id) values($1,$2)",
+                space,
+                owner,
+            )
+        await db.execute(
+            "insert into public.space_members(space_id,user_id) values($1,$2)", GROUP, B
+        )
+        await db.execute("insert into public.space_invites values ($1)", INVITED)
+        for user, space, book, coll, label in (
+            (A, SA, BA, CA, "Alpha"),
+            (B, SB, BB, CB, "Beta"),
+        ):
+            await db.execute(
+                """insert into public.collections(id,user_id,space_id,name,content_ids)
+                            values($1,$2,$3,$4,$5)""",
+                coll,
+                user,
+                space,
+                label,
+                str(book),
+            )
+            await db.execute(
+                """insert into public.bookmarks(id,user_id,created_by,space_id,title,url,
+                            collection_ids,notes,starred) values($1,$2,$2,$3,$4,$5,$6,'REDACT_NOTE',true)""",
+                book,
+                user,
+                space,
+                label,
+                "https://example.org/story?utm_source=REDACT_QUERY",
+                str(coll),
+            )
+        for space, author, trash in (
+            (OTHER, A, False),
+            (GROUP, A, False),
+            (INVITED, A, False),
+            (SA, B, False),
+            (SA, A, True),
+            (DUP, A, False),
+        ):
+            await db.execute(
+                """insert into public.bookmarks(id,user_id,created_by,space_id,title,url,is_trashed)
+                                values($1,$2,$3,$4,$5,'https://example.org/test',$6)""",
+                uuid4(),
+                A,
+                author,
+                space,
+                "Second private save" if space == DUP else "REDACT",
+                trash,
+            )
+        for role in ("anon", "authenticated", "service_role"):
+            assert not await db.fetchval(
+                "select has_schema_privilege($1::text,'linq_mcp','USAGE')", role
+            )
+        for role in ("linq_mcp_login", "linq_mcp_oauth"):
+            for table in ("public.bookmarks", "public.collections", "auth.users"):
+                assert not await db.fetchval(
+                    "select has_table_privilege($1::text,$2::text,'SELECT,INSERT,UPDATE,DELETE')",
+                    role,
+                    table,
+                )
+        print("Role separation and restricted table access passed")
+    finally:
+        await db.close()
+
+
+async def control(action):
+    db = await local_db()
+    try:
+        if action in ("on", "off"):
+            await db.execute("update linq_mcp.control set enabled=$1", action == "on")
+        if action == "share":
+            await db.execute(
+                "insert into public.space_members(space_id,user_id) values($1,$2)",
+                SA,
+                B,
+            )
+        if action == "unshare":
+            await db.execute(
+                "delete from public.space_members where space_id=$1 and user_id=$2",
+                SA,
+                B,
+            )
+        if action == "finish":
+            await db.execute("update linq_mcp.control set enabled=false")
+            await db.execute("delete from linq_mcp.limits")
+    finally:
+        await db.close()
+
+
+def auth(request):
+    assert request.url.host == PROJECT + ".supabase.co"
+    if request.url.path.endswith("logout"):
+        assert request.url.params["scope"] == "local"
+        return httpx.Response(204)
+    body = json.loads(request.content)
+    if request.url.path.endswith("otp"):
+        assert body["create_user"] is False
+        return httpx.Response(200, json={})
+    if body.get("token") != "12345678" and body.get("password") != SECRET:
+        return httpx.Response(400, json={})
+    email = body["email"]
+    return httpx.Response(
+        200,
+        json={
+            "user": {
+                "email": email,
+                "id": str(USERS[email]),
+                "email_confirmed_at": "verified",
+            },
+            "access_token": SECRET,
+        },
+    )
+
+
+def signin(c, cid, email, cancel=False, password=False):
+    verifier = secrets.token_urlsafe(48)
+    challenge = (
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+        .decode()
+        .rstrip("=")
+    )
+    callback = CLIENTS[cid][1]
+    params = {
+        "client_id": cid,
+        "response_type": "code",
+        "code_challenge_method": "S256",
+        "code_challenge": challenge,
+        "state": secrets.token_urlsafe(30),
+        "redirect_uri": callback,
+        "resource": ORIGIN + "/mcp",
+        "scope": "library.read",
+    }
+    assert (
+        c.get(
+            "/authorize", params=dict(params, redirect_uri="https://example.org/")
+        ).status_code
+        == 400
+    )
+    assert (
+        c.get(
+            "/authorize", params=dict(params, resource="https://example.org/")
+        ).status_code
+        == 400
+    )
+    response = c.get("/authorize", params=params)
+    assert response.headers.get("location") == ORIGIN + "/connect", response.status_code
+    assert "secure" in response.headers["set-cookie"].lower()
+    csrf = re.search('name="csrf" value="([^"]+)"', c.get("/connect").text)[1]
+
+    def post(action, **kw):
+        return c.post(
+            "/connect",
+            headers={"origin": ORIGIN},
+            data={"action": action, "csrf": csrf, **kw},
+        )
+
+    assert post("allow", csrf="invalid").status_code == 403
+    assert post("allow").status_code == 400
+    if cancel:
+        assert "access_denied" in post("cancel").headers["location"]
+        return
+    if password:
+        consent = post("password", email=email, password=SECRET)
+    else:
+        assert "One-time code" in post("send", email=email).text
+        assert "Sign-in failed" in post("verify", email=email, code="000000").text
+        consent = post("verify", email=email, code="12345678")
+    assert "Allow read access" in consent.text and SECRET not in consent.text, (
+        consent.status_code
+    )
+    approved = post("allow")
+    assert approved.status_code == 303, approved.status_code
+    url = approved.headers["location"]
+    args = parse_qs(urlsplit(url).query)
+    assert (
+        url.split("?")[0] == callback
+        and args["state"] == [params["state"]]
+        and args["iss"] == [ORIGIN + "/"]
+    )
+    body = {
+        "client_id": cid,
+        "code": args["code"][0],
+        "redirect_uri": callback,
+        "grant_type": "authorization_code",
+        "resource": ORIGIN + "/mcp",
+        "code_verifier": verifier,
+    }
+    assert c.post("/token", data=dict(body, code_verifier="z" * 64)).status_code == 400
+    result = c.post("/token", data=body)
+    assert result.status_code == 200, result.status_code
+    assert c.post("/token", data=body).status_code == 400
+    return result.json()
+
+
+def rpc(c, token, name=None, **kwargs):
+    return c.post(
+        "/mcp",
+        headers={
+            "authorization": "Bearer " + token["access_token"],
+            "accept": "application/json, text/event-stream",
+            "mcp-protocol-version": "2025-11-25",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call" if name else "tools/list",
+            "params": {"name": name, "arguments": kwargs} if name else {},
+        },
+    )
+
+
+def suite():
+    chat, claude = CLIENTS
+    first, second = USERS
+
+    def client():
+        return TestClient(
+            build(CONF, ORIGIN, httpx.MockTransport(auth)),
+            base_url=ORIGIN,
+            follow_redirects=False,
+        )
+
+    with client() as c:
+        assert c.post("/mcp").status_code == 401
+        assert c.get("/v1/analyze").status_code == 404
+        assert (
+            c.get("/.well-known/oauth-authorization-server").json()["issuer"]
+            == ORIGIN + "/"
+        )
+        signin(c, chat, first, cancel=True)
+        a = signin(c, chat, first)
+        b = signin(c, chat, second)
+        other = signin(c, claude, first, password=True)
+        print(
+            "Two accounts, two clients, OTP/password, consent, cancellation, PKCE and single-use codes passed"
+        )
+    with client() as c:
+        for t, own, foreign, book, coll, otherbook, othercoll, count in (
+            (a, "Alpha", "Beta", BA, CA, BB, CB, 2),
+            (b, "Beta", "Alpha", BB, CB, BA, CA, 1),
+        ):
+            assert len(rpc(c, t).json()["result"]["tools"]) == 5
+
+            def call(name, t=t, foreign=foreign, **kw):
+                resp = rpc(c, t, name, **kw)
+                assert foreign not in resp.text and "REDACT" not in resp.text
+                result = resp.json()["result"]
+                assert not result.get("isError"), (name, result["content"][0]["text"])
+                return result["structuredContent"]
+
+            assert len(call("list_bookmarks")["items"]) == count
+            assert call("get_bookmark", bookmark_id=str(book))["title"] == own
+            assert call("search_bookmarks", query=own)["items"][0]["id"] == str(book)
+            assert not call("search_bookmarks", query=foreign)["items"]
+            assert len(call("list_collections")["items"]) == 1
+            assert len(call("get_collection", collection_id=str(coll))["items"]) == 1
+            for name, params in (
+                ("get_bookmark", {"bookmark_id": str(otherbook)}),
+                ("get_collection", {"collection_id": str(othercoll)}),
+                ("list_bookmarks", {"user_id": str(A)}),
+            ):
+                assert rpc(c, t, name, **params).json()["result"]["isError"]
+        cursor = rpc(c, a, "list_bookmarks", limit=1).json()["result"][
+            "structuredContent"
+        ]["next_cursor"]
+        assert rpc(c, b, "list_bookmarks", limit=1, cursor=cursor).json()["result"][
+            "isError"
+        ]
+        print(
+            "All five tools passed after restart, including cross-user ID and cursor rejection"
+        )
+        body = {
+            "client_id": chat,
+            "grant_type": "refresh_token",
+            "refresh_token": a["refresh_token"],
+        }
+        assert c.post("/token", data=dict(body, client_id=claude)).status_code == 400
+        rotated = c.post("/token", data=body)
+        assert rotated.status_code == 200
+        assert (
+            c.post("/token", data=body).status_code == 400
+            and rpc(c, a).status_code == 401
+        )
+        a = rotated.json()
+        assert (
+            c.post(
+                "/revoke", data={"client_id": chat, "token": a["refresh_token"]}
+            ).status_code
+            == 200
+        )
+        assert rpc(c, a).status_code == 401
+        assert rpc(c, b).status_code == 200 and rpc(c, other).status_code == 200
+        asyncio.run(control("off"))
+        assert rpc(c, b).status_code == 401
+        asyncio.run(control("on"))
+        for action in ("share", "unshare"):
+            asyncio.run(control(action))
+            assert rpc(c, other, "get_bookmark", bookmark_id=str(BA)).json()["result"][
+                "isError"
+            ]
+        print(
+            "Refresh rotation, revocation, emergency shutdown, sharing and unsharing passed"
+        )
+
+
+if __name__ == "__main__":
+    asyncio.run(prepare())
+    try:
+        suite()
+    finally:
+        asyncio.run(control("finish"))

@@ -24,11 +24,20 @@ The keys live here; the app authenticates to this instead.
 from .models import (
     AnalyzeRequest,
     AnalyzeResponse,
+    EmbeddingBlock,
     EmbedRequest,
     EmbedResponse,
-    EmbeddingBlock,
 )
-from .service import AnalysisService
+
+
+def __getattr__(name: str):
+    # Keep the public export without importing AI providers into the MCP process.
+    if name == "AnalysisService":
+        from .service import AnalysisService
+
+        return AnalysisService
+    raise AttributeError(name)
+
 
 __all__ = [
     "AnalysisService",

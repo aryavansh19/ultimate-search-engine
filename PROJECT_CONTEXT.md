@@ -75,3 +75,18 @@ Both test registrations passed discovery, consent, the five SDK tool calls
 and revocation through the HTTPS tunnel. The test left zero active grants
 and zero Auth sessions. Actual ChatGPT and Claude UI connections, production
 data access and general availability remain outside this verification.
+
+## 2026-12-22 — Isolated production connector
+
+Branch `codex/linq-mcp-production` starts from `deploy/render` at `2aa7535`.
+The standalone factory, consent and OAuth provider are in
+`src/linq_server/connector/`. See [the release guide](deploy/mcp/PRODUCTION.md)
+for the disabled-by-default migration, account boundaries and rollback.
+The package defers importing enrichment until its public export is requested.
+The enrichment build, credentials, API routes and service configuration stay
+unchanged. The separate connector uses only `requirements-connector.txt`.
+
+An isolated PostgreSQL test verified the five tools with two accounts and both
+client registrations, including access denial across users and after sharing,
+revocation, and restart. Supabase sign-in responses in that test were simulated.
+Live sign-in and hosted client consent need their own verification.
