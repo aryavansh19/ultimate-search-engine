@@ -109,8 +109,13 @@ LIST_COLLECTIONS = """
     left join page on true order by sort_name, id
 """
 
+# Evaluate each field once. Only a multi-word search without a higher-ranked
+# match needs the combined document. Both totals and paging reuse the ranking.
 LIST_BOOKMARKS = """
-    with candidates as (
+    with terms as materialized (
+        select plainto_tsquery('simple', $6) as simple_query,
+               plainto_tsquery('english', $6) as english_query
+    ), candidates as (
         select b.*,
                lower(substring(b.url from '(?i)^https?://([a-z0-9.-]+)(?:[/?#]|$)')) as host,
                coalesce(b.summary, '') as summary_text,
@@ -121,53 +126,52 @@ LIST_BOOKMARKS = """
           and ($4::timestamptz is null or saved_at < $4)
           and ($5::uuid is null or exists (
               select from linq_mcp.memberships m where m.bookmark_id = b.id and m.collection_id = $5))
-    ), evaluated as (
+    ), evaluated as materialized (
         select c.*,
                case when $6::text is null then false else (
                    lower(title) = lower($6)
                    or strpos(lower(title), lower($6)) > 0
-                   or to_tsvector('simple', title) @@ plainto_tsquery('simple', $6)
-                   or (numnode(plainto_tsquery('english', $6)) > 0
-                       and to_tsvector('english', title) @@ plainto_tsquery('english', $6))
+                   or to_tsvector('simple', title) @@ simple_query
+                   or (numnode(english_query) > 0
+                       and to_tsvector('english', title) @@ english_query)
                ) end as hit_title,
                case when $6::text is null then false else (
                    (strpos($6, '.') > 0 and host = lower($6))
                    or strpos(coalesce(host, ''), lower($6)) > 0
                ) end as hit_domain,
                case when $6::text is null then false else (
-                   lower($6) = any(select lower(t) from unnest(coalesce(tags, '{}'::text[])) as t)
-                   or strpos(lower(tags_text), lower($6)) > 0
-                   or to_tsvector('simple', tags_text) @@ plainto_tsquery('simple', $6)
-                   or (numnode(plainto_tsquery('english', $6)) > 0
-                       and to_tsvector('english', tags_text) @@ plainto_tsquery('english', $6))
+                   strpos(lower(tags_text), lower($6)) > 0
+                   or to_tsvector('simple', tags_text) @@ simple_query
+                   or (numnode(english_query) > 0
+                       and to_tsvector('english', tags_text) @@ english_query)
                ) end as hit_tags,
                case when $6::text is null then false else (
                    strpos(lower(summary_text), lower($6)) > 0
-                   or to_tsvector('simple', summary_text) @@ plainto_tsquery('simple', $6)
-                   or (numnode(plainto_tsquery('english', $6)) > 0
-                       and to_tsvector('english', summary_text) @@ plainto_tsquery('english', $6))
+                   or to_tsvector('simple', summary_text) @@ simple_query
+                   or (numnode(english_query) > 0
+                       and to_tsvector('english', summary_text) @@ english_query)
                ) end as hit_summary,
-               case when $6::text is null or strpos($6, ' ') = 0 then false else (
-                   to_tsvector('simple', title || ' ' || tags_text || ' ' || summary_text)
-                       @@ plainto_tsquery('simple', $6)
-                   or (numnode(plainto_tsquery('english', $6)) > 0
-                       and to_tsvector('english', title || ' ' || tags_text || ' ' || summary_text)
-                           @@ plainto_tsquery('english', $6))
-               ) end as hit_combined
-        from candidates c where ($7::text is null or host = $7)
-    ), ranked as (
-        select e.*,
+               simple_query, english_query
+        from candidates c cross join terms where ($7::text is null or host = $7)
+    ), ranked as materialized (
+        select id, title, url, saved_at, starred, summary, tags,
+               hit_title, hit_domain, hit_tags, hit_summary,
           case when $6::text is null then 0
                when lower(title) = lower($6) or (strpos($6, '.') > 0 and host = lower($6)) then 5
                when hit_title then 4
                when hit_tags then 3
-               when hit_summary or hit_combined then 2
+               when hit_summary then 2
+               when strpos($6, ' ') > 0 and (
+                   to_tsvector('simple', title || ' ' || tags_text || ' ' || summary_text)
+                       @@ simple_query
+                   or (numnode(english_query) > 0
+                       and to_tsvector('english', title || ' ' || tags_text || ' ' || summary_text)
+                           @@ english_query)
+               ) then 2
                when hit_domain then 1 else 0 end as score
-        from evaluated e
-    ), matches as materialized (
-        select id, title, url, saved_at, starred, summary, tags,
-               hit_title, hit_domain, hit_tags, hit_summary, hit_combined, score
-        from ranked where $6 is null or score > 0
+        from evaluated
+    ), matches as (
+        select *, score = 2 and not hit_summary as hit_combined from ranked where $6 is null or score > 0
     ), page as (
         select * from matches
         where $8::integer is null or (score, saved_at, id) < ($8, $9::timestamptz, $10::uuid)

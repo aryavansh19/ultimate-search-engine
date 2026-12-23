@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "linq-bookmarks": {
+      "url": "https://mcp.trylinq.tech/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://mcp.trylinq.tech/authorize",
+            "tokenUrl": "https://mcp.trylinq.tech/token",
+            "client": {
+              "mode": "provided",
+              "clientId": "linq-chatgpt",
+              "tokenEndpointAuthMethod": "none"
+            }
+          }
+        }
+      }
+    }
+  }
+}

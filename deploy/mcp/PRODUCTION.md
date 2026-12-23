@@ -101,3 +101,39 @@ The script uses real PostgreSQL and simulated Auth responses. It exercises two
 accounts and three registrations, including the emergency switch, revocation,
 cross-account ID and cursor rejection, OTP and password consent, and restart.
 It never connects to the production database or follows assistant callbacks.
+
+## LinQ Bookmarks public release
+
+Apply the app settings migration `supabase/migrations/20261223054000_connector_settings.sql`
+after the previous connector migrations. It adds two authenticated RPCs in
+`public` and keeps `linq_mcp` private. Both bind the expected account to
+`auth.uid()`. The list returns distinct client IDs with unexpired grants.
+Disconnect cancels identified pending flows, outstanding codes and all grants
+for the selected assistant on that account. Already delivered results stay in
+the host. Recheck the list after disconnect. Roll out the website before iOS.
+
+In the isolated environment above, run `PYTHONPATH=src python tests/connector/check_scale.py`
+to exercise 100, 1,000 and 10,000 synthetic rows. Each output line gives the
+added row count, query, result count and elapsed milliseconds. Use a fresh
+disposable database after changing migrations. The login responses are mocked.
+
+From `deploy/mcp/distribution` run `python3 preflight.py` after deployment.
+It checks public URLs and metadata without a token. It cannot verify delivery
+of mail or real host consent. Use `python3 package.py /path/to/new.zip` for
+the OpenAI remote plugin. The package excludes the registry descriptor,
+reviewer credentials, private code, database files and service configuration.
+Submit `server.json` separately after verifying the domain. The Claude single
+connector uses the remote URL directly. Confirm the publisher name, privacy
+effective date, availability, review recording and callback addresses at launch.
+
+Roll back connector code independently. To withdraw iOS management, first
+withdraw the affected app build, then revoke execute on both functions from
+`authenticated`. The existing consent page can still revoke access. Keep
+authorization records and the original migrations intact.
+
+To inspect a bounded log window locally, pipe it to `python3 distribution/metrics.py`
+from this directory. Uvicorn’s info-level application logger carries the tool
+name, fixed outcome and milliseconds. Keep access logs disabled. The report
+counts validated calls and rate-limited requests separately. It excludes connection
+setup and transport failures. Use provider monitoring for uptime, database
+capacity and HTTP errors. It does not count people or measure retention.

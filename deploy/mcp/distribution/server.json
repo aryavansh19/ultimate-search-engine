@@ -1,0 +1,14 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "tech.trylinq/linq-bookmarks",
+  "title": "LinQ Bookmarks",
+  "description": "Find saved links, starred bookmarks and private collections from your synced LinQ library.",
+  "version": "1.0.0",
+  "websiteUrl": "https://www.trylinq.tech/mcp",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://mcp.trylinq.tech/mcp"
+    }
+  ]
+}
