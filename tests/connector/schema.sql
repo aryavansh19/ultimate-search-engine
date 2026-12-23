@@ -29,3 +29,8 @@ create table public.collections(
     id uuid primary key, user_id uuid, space_id uuid, name text, content_ids text,
     created_at timestamptz default now()
 );
+create table public.search_enrichments(
+    bookmark_id uuid primary key, user_id uuid not null, summary text not null default '',
+    tags jsonb not null default '[]'::jsonb, analysis_status text not null default 'enriched',
+    updated_at timestamptz not null default now()
+);

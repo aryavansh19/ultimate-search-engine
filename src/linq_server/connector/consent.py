@@ -106,8 +106,8 @@ def form(flow, csrf, message="", email="", *, password_mode=False):
         title = f"Connect {name} to LinQ"
         intro = f"Sign in to review {name}’s request for read-only access to your bookmarks."
         body = f"""<details class="help">
-          <summary>Using Apple?</summary>
-          <p>If you chose Hide My Email, use the relay address shown in LinQ.</p>
+          <summary>Signed up with Google or Apple?</summary>
+          <p>Enter your Google or Apple email to receive a sign-in code. If you chose Hide My Email with Apple, use the relay address shown in LinQ.</p>
         </details>{email_field}"""
         if password_mode:
             body += """
@@ -143,7 +143,7 @@ def form(flow, csrf, message="", email="", *, password_mode=False):
         body = f"""
         <div class="permissions">
           <h2>Read-only access for up to 90 days</h2>
-          <p>{name} can read titles, links, dates, stars and collections in eligible private spaces
+          <p>{name} can read titles, AI summaries, tags, links, dates, stars and collections in eligible private spaces
           you created and own alone, including custom spaces.</p>
           <p>Notes, hidden saves, trash and spaces with invitations or a history of sharing stay private.</p>
         </div>

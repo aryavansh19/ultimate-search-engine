@@ -100,10 +100,12 @@ class Bookmark(Contract):
     url: str | None
     saved_at: AwareDatetime
     starred: bool
+    summary: str | None = None
+    tags: list[str] = Field(default_factory=list)
 
 
 class Match(Bookmark):
-    matched_on: list[Literal["title", "domain"]]
+    matched_on: list[Literal["title", "domain", "tags", "summary"]]
 
 
 class Detail(Bookmark):
@@ -137,7 +139,7 @@ TOOLS = {
     "search_bookmarks": (
         Search,
         MatchesPage,
-        "Find saved titles and domains by keyword, optionally filtered.",
+        "Find saved bookmarks by keyword across titles, AI summaries, tags, and domains, optionally filtered.",
     ),
     "get_bookmark": (
         BookmarkID,

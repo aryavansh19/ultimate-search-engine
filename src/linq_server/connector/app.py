@@ -248,6 +248,7 @@ def build(conf, origin, auth_transport=None):
                         await app.state.writer.execute(
                             f"delete from linq_mcp.{table} where {deadline}<now()"
                         )
+                    await app.state.writer.execute("select linq_mcp.prune_grants()")
 
         response = await call_next(request)
         redirect = response.headers.get("location", "")

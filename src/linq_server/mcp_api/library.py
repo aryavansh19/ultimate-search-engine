@@ -6,7 +6,7 @@ import ipaddress
 import json
 import re
 from datetime import UTC, datetime
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlsplit
 from uuid import UUID
 
 import asyncpg
@@ -48,17 +48,38 @@ def public_link(raw):
             if re.fullmatch(r"[\w-]{11}", video, re.ASCII):
                 return host, f"{base}/watch?v={video}"
             return host, None
+        reddit_share = host in (
+            "reddit.com",
+            "www.reddit.com",
+            "old.reddit.com",
+            "m.reddit.com",
+        )
+        path_guard = (
+            r"(?i)/(?:auth|invite|token|reset|private|verify|magic|share)(?:/|$)"
+            if reddit_share
+            else r"(?i)/(?:auth|invite|token|reset|private|verify|magic|share|s)(?:/|$)"
+        )
+        query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
+        sensitive_param = re.compile(
+            r"(?i)(?:^|[_.-])(?:token|key|auth|sig|signature|credential|expires|code|password|secret)$"
+        )
         if (
             len(parsed.path) > 512
-            or "%" in parsed.path
-            or re.search(
-                r"(?i)/(?:auth|invite|token|reset|private|verify|magic|share|s)(?:/|$)", parsed.path
-            )
-            or re.search(r"[\w-]{32,}", parsed.path)
-            or re.search(r"(?i)(?:token|key|auth|sig|credential|expires|code|password)", parsed.query)
+            or re.search(r"(?i)%(?:00|2e|2f|5c)", parsed.path)
+            or re.search(path_guard, parsed.path)
+            or re.search(r"[A-Za-z0-9]{32,}", parsed.path)
+            or any(sensitive_param.search(k) for k, _ in query_pairs)
         ):
             return host, None
-        return host, base + parsed.path
+        safe_params = {
+            k: v[0]
+            for k, v in parse_qs(parsed.query).items()
+            if k in ("id", "v", "q", "page", "variant")
+            and len(v) == 1
+            and re.fullmatch(r"[\w.-]{1,128}", v[0], re.ASCII)
+        }
+        suffix = f"?{urlencode(safe_params)}" if safe_params else ""
+        return host, base + parsed.path + suffix
     except ValueError:
         return None, None
 
@@ -90,24 +111,63 @@ LIST_COLLECTIONS = """
 
 LIST_BOOKMARKS = """
     with candidates as (
-        select b.*, lower(substring(b.url from '(?i)^https?://([a-z0-9.-]+)(?:[/?#]|$)')) as host
+        select b.*,
+               lower(substring(b.url from '(?i)^https?://([a-z0-9.-]+)(?:[/?#]|$)')) as host,
+               coalesce(b.summary, '') as summary_text,
+               array_to_string(coalesce(b.tags, '{}'::text[]), ' ') as tags_text
         from linq_mcp.bookmarks b
         where saved_at <= $1 and ($2::boolean is null or starred = $2)
           and ($3::timestamptz is null or saved_at >= $3)
           and ($4::timestamptz is null or saved_at < $4)
           and ($5::uuid is null or exists (
               select from linq_mcp.memberships m where m.bookmark_id = b.id and m.collection_id = $5))
-    ), ranked as (
+    ), evaluated as (
         select c.*,
-          case when $6::text is null then 0
-               when lower(title) = lower($6) or (strpos($6, '.') > 0 and host = lower($6)) then 3
-               when strpos(lower(title), lower($6)) > 0 then 2
-               when strpos($6, ' ') > 0
-                    and to_tsvector('simple', title) @@ plainto_tsquery('simple', $6) then 2
-               when strpos(host, lower($6)) > 0 then 1 else 0 end as score
+               case when $6::text is null then false else (
+                   lower(title) = lower($6)
+                   or strpos(lower(title), lower($6)) > 0
+                   or to_tsvector('simple', title) @@ plainto_tsquery('simple', $6)
+                   or (numnode(plainto_tsquery('english', $6)) > 0
+                       and to_tsvector('english', title) @@ plainto_tsquery('english', $6))
+               ) end as hit_title,
+               case when $6::text is null then false else (
+                   (strpos($6, '.') > 0 and host = lower($6))
+                   or strpos(coalesce(host, ''), lower($6)) > 0
+               ) end as hit_domain,
+               case when $6::text is null then false else (
+                   lower($6) = any(select lower(t) from unnest(coalesce(tags, '{}'::text[])) as t)
+                   or strpos(lower(tags_text), lower($6)) > 0
+                   or to_tsvector('simple', tags_text) @@ plainto_tsquery('simple', $6)
+                   or (numnode(plainto_tsquery('english', $6)) > 0
+                       and to_tsvector('english', tags_text) @@ plainto_tsquery('english', $6))
+               ) end as hit_tags,
+               case when $6::text is null then false else (
+                   strpos(lower(summary_text), lower($6)) > 0
+                   or to_tsvector('simple', summary_text) @@ plainto_tsquery('simple', $6)
+                   or (numnode(plainto_tsquery('english', $6)) > 0
+                       and to_tsvector('english', summary_text) @@ plainto_tsquery('english', $6))
+               ) end as hit_summary,
+               case when $6::text is null or strpos($6, ' ') = 0 then false else (
+                   to_tsvector('simple', title || ' ' || tags_text || ' ' || summary_text)
+                       @@ plainto_tsquery('simple', $6)
+                   or (numnode(plainto_tsquery('english', $6)) > 0
+                       and to_tsvector('english', title || ' ' || tags_text || ' ' || summary_text)
+                           @@ plainto_tsquery('english', $6))
+               ) end as hit_combined
         from candidates c where ($7::text is null or host = $7)
+    ), ranked as (
+        select e.*,
+          case when $6::text is null then 0
+               when lower(title) = lower($6) or (strpos($6, '.') > 0 and host = lower($6)) then 5
+               when hit_title then 4
+               when hit_tags then 3
+               when hit_summary or hit_combined then 2
+               when hit_domain then 1 else 0 end as score
+        from evaluated e
     ), matches as materialized (
-        select id, title, url, saved_at, starred, score from ranked where $6 is null or score > 0
+        select id, title, url, saved_at, starred, summary, tags,
+               hit_title, hit_domain, hit_tags, hit_summary, hit_combined, score
+        from ranked where $6 is null or score > 0
     ), page as (
         select * from matches
         where $8::integer is null or (score, saved_at, id) < ($8, $9::timestamptz, $10::uuid)
@@ -127,6 +187,8 @@ def bookmark(row):
         "domain": domain,
         "saved_at": row["saved_at"],
         "starred": row["starred"],
+        "summary": row["summary"],
+        "tags": list(row["tags"] or []),
     }
 
 
@@ -205,8 +267,26 @@ async def read(conn, cipher, principal, name, args):
         else:
             item = bookmark(row)
             if isinstance(args, Search):
-                exact_host = item["domain"] == args.query.lower()
-                item["matched_on"] = ["domain" if row["score"] == 1 or exact_host else "title"]
+                matched = [
+                    field
+                    for field, flag in (
+                        ("title", row["hit_title"]),
+                        ("domain", row["hit_domain"]),
+                        ("tags", row["hit_tags"]),
+                        ("summary", row["hit_summary"]),
+                    )
+                    if flag
+                ]
+                if not matched and row["hit_combined"]:
+                    terms = [t.lower() for t in args.query.split() if t]
+                    haystacks = (
+                        ("title", (item["title"] or "").lower()),
+                        ("domain", (item["domain"] or "").lower()),
+                        ("tags", " ".join(item["tags"]).lower()),
+                        ("summary", (item["summary"] or "").lower()),
+                    )
+                    matched = [f for f, h in haystacks if any(t in h for t in terms)] or ["summary"]
+                item["matched_on"] = matched or ["title"]
         # Leave room for both structured and text content and the continuation token.
         size += len(json.dumps(item, default=str).encode())
         if size > 24000:

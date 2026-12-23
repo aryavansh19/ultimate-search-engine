@@ -54,7 +54,8 @@ where (select enabled from linq_mcp.control)
 create view linq_mcp.bookmarks with (security_barrier = true) as
 select b.id, left(coalesce(b.title, ''), 512) as title,
        left(b.url, 4097) as url, b.created_at::timestamptz as saved_at,
-       coalesce(b.starred, false) as starred
+       coalesce(b.starred, false) as starred,
+       null::text as summary, '{}'::text[] as tags
 from public.bookmarks b join linq_mcp.active_library a
     on a.user_id = b.user_id and a.space_id = b.space_id
 where b.created_by = a.user_id and b.is_trashed is false and b.created_at is not null;

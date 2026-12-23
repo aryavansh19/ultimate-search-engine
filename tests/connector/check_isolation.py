@@ -164,7 +164,12 @@ async def prepare():
                 "select has_schema_privilege($1::text,'linq_mcp','USAGE')", role
             )
         for role in ("linq_mcp_login", "linq_mcp_oauth"):
-            for table in ("public.bookmarks", "public.collections", "auth.users"):
+            for table in (
+                "public.bookmarks",
+                "public.collections",
+                "public.search_enrichments",
+                "auth.users",
+            ):
                 assert not await db.fetchval(
                     "select has_table_privilege($1::text,$2::text,'SELECT,INSERT,UPDATE,DELETE')",
                     role,
