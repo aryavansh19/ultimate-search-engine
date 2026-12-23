@@ -20,8 +20,9 @@ COOKIE = "__Host-linq-flow"
 def page(title, body="", status=200, *, client=None):
     title = html.escape(title)
     pair = ""
-    if client:
-        icon = "claude.ico" if client == "Claude" else "openai.png"
+    icons = {"Claude": "claude.ico", "ChatGPT": "openai.png", "Codex": "openai.png"}
+    if client and client in icons:
+        icon = icons[client]
         pair = f"""
         <span class="bridge">
           <svg viewBox="0 0 24 24"><path d="M9 15l6-6M7.5 10.5 5 13a4.24 4.24 0 0 0 6 6l2.5-2.5m-3-9L13 5a4.24 4.24 0 0 1 6 6l-2.5 2.5"/></svg>

@@ -25,12 +25,17 @@ from mcp.shared.auth import (
 
 from ..mcp_api.identity import PERMISSION, Principal
 
-# Pin the OpenAI metadata document and its registered loopback hosts. No
-# client-supplied URL is fetched. Only the port can vary within a callback.
+# Pin the OpenAI and Glama metadata documents and registered callbacks. No
+# client-supplied URL is fetched. Only the port can vary within a Codex callback.
 CODEX_ID = "https://chatgpt.com/oauth/codex/client.json"
 CODEX_REDIRECTS = ("http://127.0.0.1/callback", "http://localhost/callback")
+GLAMA_ID = "https://glama.ai/mcp/inspector/oauth/client-metadata.json"
 CLIENTS = {
     CODEX_ID: ("Codex", CODEX_REDIRECTS[0]),
+    GLAMA_ID: (
+        "Glama MCP Inspector",
+        "https://glama.ai/mcp/inspector/oauth/callback",
+    ),
     "linq-chatgpt": (
         "ChatGPT",
         "https://chatgpt.com/connector_platform_oauth_redirect",
