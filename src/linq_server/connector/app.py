@@ -166,6 +166,13 @@ def build(conf, origin, auth_transport=None):
     async def resource():
         return metadata(settings)
 
+    @app.get("/mcp/.well-known/glama.json")
+    async def glama_claim():
+        return {
+            "$schema": "https://glama.ai/mcp/schemas/connector.json",
+            "claim": os.environ.get("GLAMA_CLAIM_TOKEN", "REPLACE_WITH_GLAMA_CLAIM_TOKEN"),
+        }
+
     @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
         await app.state.writer.fetchval("select enabled from linq_mcp.control")
