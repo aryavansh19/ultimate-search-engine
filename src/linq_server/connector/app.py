@@ -166,7 +166,7 @@ def build(conf, origin, auth_transport=None):
     async def resource():
         return metadata(settings)
 
-    @app.get("/health")
+    @app.api_route("/health", methods=["GET", "HEAD"])
     async def health():
         await app.state.writer.fetchval("select enabled from linq_mcp.control")
         return {"ok": True}
