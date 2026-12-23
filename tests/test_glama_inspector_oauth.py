@@ -108,6 +108,10 @@ class GlamaInspectorOAuthTests(unittest.TestCase):
             ("linq-claude", "https://claude.ai/api/mcp/auth_callback"),
             ("linq-chatgpt", "https://chatgpt.com/connector_platform_oauth_redirect"),
             (CODEX_ID, "http://127.0.0.1:53120/callback"),
+            (
+                "https://glama.ai/api/app/mcp/oauth/client-metadata.json",
+                "https://glama.ai/api/app/mcp/oauth/callback",
+            ),
         ):
             with self.subTest(client_id=cid):
                 resp = self._authorize(client_id=cid, redirect_uri=redir)
@@ -134,9 +138,15 @@ class GlamaInspectorOAuthTests(unittest.TestCase):
     def test_migration_includes_all_four_clients(self):
         mig = (
             Path(__file__).resolve().parents[1]
-            / "deploy/mcp/supabase/migrations/20261223084500_glama_inspector_oauth.sql"
+            / "deploy/mcp/supabase/migrations/20261223120000_glama_app_oauth.sql"
         ).read_text(encoding="utf-8")
-        for cid in ("linq-chatgpt", "linq-claude", CODEX_ID, GLAMA_ID):
+        for cid in (
+            "linq-chatgpt",
+            "linq-claude",
+            CODEX_ID,
+            GLAMA_ID,
+            "https://glama.ai/api/app/mcp/oauth/client-metadata.json",
+        ):
             self.assertIn(cid, mig)
 
 

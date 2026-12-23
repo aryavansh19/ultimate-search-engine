@@ -30,11 +30,16 @@ from ..mcp_api.identity import PERMISSION, Principal
 CODEX_ID = "https://chatgpt.com/oauth/codex/client.json"
 CODEX_REDIRECTS = ("http://127.0.0.1/callback", "http://localhost/callback")
 GLAMA_ID = "https://glama.ai/mcp/inspector/oauth/client-metadata.json"
+GLAMA_APP_ID = "https://glama.ai/api/app/mcp/oauth/client-metadata.json"
 CLIENTS = {
     CODEX_ID: ("Codex", CODEX_REDIRECTS[0]),
     GLAMA_ID: (
         "Glama MCP Inspector",
         "https://glama.ai/mcp/inspector/oauth/callback",
+    ),
+    GLAMA_APP_ID: (
+        "Glama",
+        "https://glama.ai/api/app/mcp/oauth/callback",
     ),
     "linq-chatgpt": (
         "ChatGPT",
