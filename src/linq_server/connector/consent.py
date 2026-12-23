@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import hmac
 import html
 import re
@@ -122,6 +124,10 @@ def form(flow, csrf, message="", email="", *, password_mode=False):
             <button name="action" value="send">Send a sign-in code
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></svg>
             </button>
+            <button class="secondary" name="action" value="google" formnovalidate>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12.2c0-.7-.1-1.4-.2-2H12v3.8h5a4.3 4.3 0 0 1-1.9 2.8v2.3h3.1c1.8-1.7 2.8-4.1 2.8-6.9z"/><path d="M12 21c2.5 0 4.6-.8 6.2-2.2l-3.1-2.3c-.8.6-1.9.9-3.1.9-2.4 0-4.4-1.6-5.1-3.8H3.7v2.4A9 9 0 0 0 12 21z"/><path d="M6.9 13.6a5.4 5.4 0 0 1 0-3.2V8H3.7a9 9 0 0 0 0 8l3.2-2.4z"/><path d="M12 6.6c1.4 0 2.6.5 3.6 1.4l2.7-2.7A9 9 0 0 0 3.7 8l3.2 2.4c.7-2.2 2.7-3.8 5.1-3.8z"/></svg>
+              Continue with Google
+            </button>
             <button class="secondary" name="action" value="show_password" formnovalidate>
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 14a5.5 5.5 0 1 0-4-4l-7 7v4h4v-3h3v-2z"/>
                 <circle cx="16" cy="8" r="1"/></svg>
@@ -219,6 +225,38 @@ async def connect(request):
     if action == "cancel":
         await db.execute("delete from linq_mcp.pending where handle=$1", key)
         return finish(flow, error="access_denied")
+    if (
+        action == "google"
+        and flow["email_hash"] is None
+        and not flow["user_id"]
+    ):
+        if not await allowed(db, keyed(state, "oauth_login"), 60, 60):
+            return page("Too many requests", "<p>Try again later.</p>", 429)
+        verifier = secrets.token_urlsafe(48)
+        challenge = (
+            base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode()
+        )
+        saved = await db.fetchval(
+            """update linq_mcp.pending set oauth_verifier=$1
+               where handle=$2 and email_hash is null and user_id is null
+                 and expires_at>now() returning true""",
+            verifier,
+            key,
+        )
+        if not saved:
+            return expired()
+        auth_base = str(state.auth.base_url).rstrip("/")
+        target = f"{auth_base}/authorize?" + urlencode(
+            {
+                "provider": "google",
+                "redirect_to": f"{state.origin}/connect/callback",
+                "code_challenge": challenge,
+                "code_challenge_method": "S256",
+            }
+        )
+        return RedirectResponse(target, 303)
     email = str(fields.get("email", "")).strip().lower()
     if (
         action in ("show_password", "show_code")
@@ -351,3 +389,69 @@ async def connect(request):
             flow["redirect_uri"],
         )
         return finish(flow, code=code)
+
+
+async def connect_callback(request):
+    state = request.app.state
+    handle = request.cookies.get(COOKIE, "")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", handle):
+        return expired()
+    key = digest(handle)
+    csrf = keyed(state, "form:" + handle).hex()
+    db = state.writer
+    flow = await db.fetchrow(
+        "select * from linq_mcp.pending where handle=$1 and user_id is null and expires_at>now()",
+        key,
+    )
+    if not flow:
+        return expired()
+    if request.query_params.get("error"):
+        await db.execute(
+            "update linq_mcp.pending set oauth_verifier=null where handle=$1", key
+        )
+        return form(flow, csrf, "Google sign-in was canceled or failed. Try again.")
+    code = str(request.query_params.get("code", "")).strip()
+    verifier = await db.fetchval(
+        """update linq_mcp.pending set oauth_verifier=null
+           where handle=$1 and oauth_verifier is not null and user_id is null
+             and expires_at>now() returning oauth_verifier""",
+        key,
+    )
+    if not code or not verifier:
+        return form(flow, csrf, "Google sign-in could not be verified. Try again.")
+    try:
+        result = await state.auth.post(
+            "token?grant_type=pkce",
+            json={"auth_code": code, "code_verifier": verifier},
+        )
+    except httpx.HTTPError:
+        return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
+    if result.status_code in (400, 401, 403, 422):
+        return form(flow, csrf, "Google sign-in failed. Check your LinQ account.")
+    result.raise_for_status()
+    session = result.json()
+    user = session["user"]
+    # End only the short-lived connector login. Never revoke another device's session.
+    logout = await state.auth.post(
+        "logout?scope=local",
+        headers={"Authorization": "Bearer " + session["access_token"]},
+    )
+    logout.raise_for_status()
+    email = (user.get("email") or "").strip().lower()
+    if (
+        not email
+        or not user.get("email_confirmed_at")
+        or user.get("is_anonymous")
+        or user.get("factors")
+    ):
+        return form(flow, csrf, "This account cannot be used for LinQ MCP sign-in.")
+    updated = await db.fetchrow(
+        """update linq_mcp.pending set user_id=$1, email_hash=$2
+           where handle=$3 and user_id is null and expires_at>now() returning *""",
+        UUID(user["id"]),
+        keyed(state, "email:" + email),
+        key,
+    )
+    if not updated:
+        return expired()
+    return RedirectResponse(state.origin + "/connect", 303)

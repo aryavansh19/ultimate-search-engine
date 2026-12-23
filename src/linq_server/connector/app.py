@@ -31,7 +31,7 @@ from starlette.staticfiles import StaticFiles
 
 from ..mcp_api.identity import METADATA, PERMISSION, Settings
 from ..mcp_api.server import Gateway, metadata, server
-from .consent import COOKIE, allowed, connect, keyed
+from .consent import COOKIE, allowed, connect, connect_callback, keyed
 from .provider import CLIENTS, CODEX_ID, Provider, codex_callback
 
 PROJECT = "btkfngukyxpqijlxrbhm"
@@ -184,6 +184,7 @@ def build(conf, origin, auth_transport=None):
 
     app.add_route("/mcp", Transport(), methods=["POST"])
     app.add_route("/connect", connect, methods=["GET", "POST"])
+    app.add_route("/connect/callback", connect_callback, methods=["GET"])
     app.mount(
         "/connect/assets",
         StaticFiles(directory=Path(__file__).with_name("assets")),
@@ -202,7 +203,7 @@ def build(conf, origin, auth_transport=None):
         path = request.url.path
         if path != "/health" and request.headers.getlist("host") != [host]:
             return Response(status_code=403)
-        if path in {"/authorize", "/connect", "/token", "/revoke"}:
+        if path in {"/authorize", "/connect", "/connect/callback", "/token", "/revoke"}:
             values = request.query_params
             if len(request.url.query) > 8192 or any(
                 len(values.getlist(k)) > 1 for k in values
@@ -295,17 +296,18 @@ def build(conf, origin, auth_transport=None):
             log.warning("Connector unavailable category=%s", type(exc).__name__)
             response = JSONResponse({"error": "temporarily_unavailable"}, 503)
         response.headers["cache-control"] = "private, no-store"
+        connect_page = request.url.path in {"/connect", "/connect/callback"} and response.status_code == 200
         # Browsers submit forms with Origin: null under no-referrer.
         response.headers["referrer-policy"] = (
             "same-origin"
-            if request.url.path == "/connect" and response.status_code == 200
+            if connect_page
             else "no-referrer"
         )
         response.headers["x-content-type-options"] = "nosniff"
         response.headers["content-security-policy"] = (
             "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; "
             "frame-ancestors 'none'; base-uri 'none'"
-            if request.url.path == "/connect"
+            if connect_page
             else "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
         )
         return response
