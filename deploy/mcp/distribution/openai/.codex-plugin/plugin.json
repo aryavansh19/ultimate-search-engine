@@ -1,0 +1,105 @@
+{
+  "name": "linq-bookmarks",
+  "version": "1.0.0",
+  "description": "Search bookmarks and explore private collections saved in LinQ.",
+  "author": {
+    "name": "LinQ",
+    "email": "support@trylinq.tech",
+    "url": "https://www.trylinq.tech"
+  },
+  "homepage": "https://www.trylinq.tech/mcp",
+  "keywords": [
+    "bookmarks",
+    "search",
+    "collections",
+    "read later",
+    "productivity"
+  ],
+  "extensions": {
+    "com.openai": {
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Find a bookmark by topic",
+              "prompt": "Find bookmarks about typography in my LinQ library.",
+              "tools_triggered": "search_bookmarks",
+              "expected_behavior": "Return the saved Typography link and its URL."
+            },
+            {
+              "description": "Look up a bookmark and its collection",
+              "prompt": "Which collection contains my saved Typography link? Is it starred?",
+              "tools_triggered": "search_bookmarks, get_bookmark",
+              "expected_behavior": "Look up the matching bookmark by returned ID and report Design and starred."
+            },
+            {
+              "description": "Browse starred items",
+              "prompt": "Show my starred LinQ bookmarks.",
+              "tools_triggered": "list_bookmarks",
+              "expected_behavior": "Filter by starred and return Typography without the unstarred link."
+            },
+            {
+              "description": "List collections by prefix",
+              "prompt": "Which LinQ collections start with D?",
+              "tools_triggered": "list_collections",
+              "expected_behavior": "Return Design."
+            },
+            {
+              "description": "Browse a named collection",
+              "prompt": "Show the links in my Design collection in LinQ.",
+              "tools_triggered": "list_collections, get_collection",
+              "expected_behavior": "Resolve the collection ID, then return Typography and Color from Design."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Editing is unsupported. Explain read-only access and leave the bookmark intact.",
+              "prompt": "Delete my Typography bookmark from LinQ."
+            },
+            {
+              "description": "Shared libraries are excluded. Explain the boundary without searching a personal collection as a substitute.",
+              "prompt": "Show a teammate’s bookmarks from our shared LinQ space."
+            },
+            {
+              "description": "External browsing is outside the connector. Explain the limitation without claiming a live page was retrieved.",
+              "prompt": "Use LinQ to fetch the current contents of a website I have never saved."
+            }
+          ]
+        },
+        "commerce": false,
+        "commerce_description": "This connector provides read-only library access and does not process purchases."
+      },
+      "publication": {
+        "release_notes": "Initial release with five read-only tools for searching bookmarks, reading details and browsing private collections."
+      }
+    }
+  },
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "LinQ Bookmarks",
+    "shortDescription": "Find links you saved in LinQ",
+    "longDescription": "Look up a link by keyword, site, summary or tag. Browse recent saves and starred bookmarks, then explore the private collections they belong to. Requires a LinQ account with synced bookmarks. Read-only access excludes notes, trash, hidden items and shared spaces.",
+    "developerName": "LinQ",
+    "category": "Productivity",
+    "capabilities": [
+      "Search saved links",
+      "Browse bookmarks",
+      "Read private collections"
+    ],
+    "websiteURL": "https://www.trylinq.tech/mcp",
+    "supportURL": "https://www.trylinq.tech/support/",
+    "privacyPolicyURL": "https://www.trylinq.tech/privacy/",
+    "termsOfServiceURL": "https://www.trylinq.tech/terms/",
+    "defaultPrompt": [
+      "Show me my five most recent saves in LinQ.",
+      "Which design links have I saved?",
+      "List my LinQ collections."
+    ],
+    "brandColor": "#163C75",
+    "brandColorDark": "#B8D5FF",
+    "composerIcon": "./assets/icon.png",
+    "composerIconDark": "./assets/icon.png",
+    "logo": "./assets/icon.png",
+    "logoDark": "./assets/icon.png"
+  }
+}

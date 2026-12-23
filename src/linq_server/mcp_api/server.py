@@ -27,6 +27,8 @@ from .identity import METADATA, PERMISSION, Forbidden, Settings, Verifier
 from .library import LibraryError, bind, read
 
 log = logging.getLogger("linq.mcp")
+# Uvicorn configures this parent even when URL-bearing access logs are disabled.
+metrics = logging.getLogger("uvicorn.error.linq.metrics")
 
 
 def metadata(settings):
@@ -54,7 +56,11 @@ def server(settings, pool):
             input_schema=request.model_json_schema(),
             output_schema=response.model_json_schema(),
             annotations=types.ToolAnnotations(
-                read_only_hint=True, destructive_hint=False, idempotent_hint=True, open_world_hint=False
+                title=name.replace("_", " ").capitalize(),
+                read_only_hint=True,
+                destructive_hint=False,
+                idempotent_hint=True,
+                open_world_hint=False,
             ),
             meta={"securitySchemes": [{"type": "oauth2", "scopes": [PERMISSION]}]},
         )
@@ -103,7 +109,7 @@ def server(settings, pool):
             log.warning("MCP read failed category=%s", type(exc).__name__)
             return error("temporarily_unavailable")
         finally:
-            log.info(
+            metrics.info(
                 "MCP tool=%s status=%s duration_ms=%d",
                 params.name,
                 status,
@@ -168,6 +174,7 @@ class Gateway:
         except (httpx.HTTPError, jwt.PyJWTError, RuntimeError, TimeoutError):
             return await JSONResponse({"error": "temporarily_unavailable"}, 503)(scope, receive, send)
         if not self.admit(principal):
+            metrics.info("MCP rate_limited")
             return await JSONResponse({"error": "rate_limited"}, 429, headers={"Retry-After": "60"})(
                 scope, receive, send
             )

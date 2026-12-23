@@ -63,6 +63,7 @@ async def local_db():
 async def prepare():
     db = await local_db()
     try:
+        await db.execute("set time zone 'UTC'")
         if not await db.fetchval("select to_regnamespace('linq_mcp') is not null"):
             await db.execute((ROOT / "tests/connector/schema.sql").read_text())
             for migration in sorted(
@@ -138,6 +139,11 @@ async def prepare():
                 "https://example.org/story?utm_source=REDACT_QUERY",
                 str(coll),
             )
+        await db.execute(
+            """insert into public.search_enrichments(bookmark_id,user_id,summary,tags)
+               values ($1,$2,'बैटरी checklist','["notebook"]')""",
+            BA, A,
+        )
         for space, author, trash in (
             (OTHER, A, False),
             (GROUP, A, False),
@@ -393,6 +399,28 @@ def rpc(c, token, name=None, **kwargs):
     )
 
 
+async def check_settings():
+    db = await local_db()
+    try:
+        for fn in ("linq_connected_assistants(uuid)", "linq_disconnect_assistant(uuid,text)"):
+            assert not await db.fetchval(
+                "select has_function_privilege('anon', $1, 'EXECUTE')", fn
+            )
+        async with db.transaction():
+            await db.execute("set local role authenticated")
+            await db.fetchval("select set_config('request.jwt.claim.sub', $1, true)", str(A))
+            clients = "select * from public.linq_connected_assistants($1)"
+            disconnect = "select public.linq_disconnect_assistant($1, 'linq-chatgpt')"
+            assert not await db.fetch(clients, B)
+            assert not await db.fetchval(disconnect, B)
+            assert {row[0] for row in await db.fetch(clients, A)} == {"linq-chatgpt", "linq-claude"}
+            assert await db.fetchval(disconnect, A)
+            assert await db.fetchval(disconnect, A)
+            assert [row[0] for row in await db.fetch(clients, A)] == ["linq-claude"]
+    finally:
+        await db.close()
+
+
 def suite():
     chat, claude = "linq-chatgpt", "linq-claude"
     first, second = USERS
@@ -451,7 +479,12 @@ def suite():
             (a, "Alpha", "Beta", BA, CA, BB, CB, 3),
             (b, "Beta", "Alpha", BB, CB, BA, CA, 1),
         ):
-            assert len(rpc(c, t).json()["result"]["tools"]) == 5
+            tools = rpc(c, t).json()["result"]["tools"]
+            assert len(tools) == 5
+            for tool in tools:
+                hints = tool["annotations"]
+                assert hints["title"] == tool["name"].replace("_", " ").capitalize()
+                assert hints["readOnlyHint"] and not hints["destructiveHint"]
 
             def call(name, t=t, foreign=foreign, **kw):
                 resp = rpc(c, t, name, **kw)
@@ -470,6 +503,13 @@ def suite():
             assert len(call("list_bookmarks")["items"]) == count
             assert call("list_bookmarks", starred=True)["total_count"] == 1
             assert call("search_bookmarks", query=foreign)["total_count"] == 0
+            for query in ("बैटरी", "notebook", "notebook checklist"):
+                match = call("search_bookmarks", query=query)
+                assert match["total_count"] == int(own == "Alpha")
+                if own == "Alpha":
+                    assert match["items"][0]["id"] == str(BA)
+                    if query == "notebook checklist":
+                        assert set(match["items"][0]["matched_on"]) == {"tags", "summary"}
             assert call("list_collections")["total_count"] == 1
             assert call("get_collection", collection_id=str(coll))["total_count"] == 1
             assert call("search_bookmarks", query="Custom")["total_count"] == int(
@@ -542,6 +582,10 @@ def suite():
         print(
             "Independent ChatGPT grants, scoped totals, private spaces and refresh passed"
         )
+        asyncio.run(check_settings())
+        assert rpc(c, sibling.json()).status_code == 401
+        assert rpc(c, other).status_code == 200 and rpc(c, b).status_code == 200
+        print("Settings list and per-assistant disconnect passed")
         asyncio.run(control("off"))
         assert rpc(c, b).status_code == 401
         asyncio.run(control("on"))

@@ -34,3 +34,7 @@ create table public.search_enrichments(
     tags jsonb not null default '[]'::jsonb, analysis_status text not null default 'enriched',
     updated_at timestamptz not null default now()
 );
+
+create function auth.uid() returns uuid language sql stable as $$
+    select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
+$$;
