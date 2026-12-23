@@ -84,6 +84,8 @@ class _FakePoolCM:
                 return None
             row["user_id"] = uid
             row["email_hash"] = ehash
+            if "oauth_verifier=null" in sql:
+                row["oauth_verifier"] = None
             return dict(row)
         if "from linq_mcp.pending" in sql:
             row = self.pending_store.get(args[0])

@@ -12,7 +12,7 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import httpx
-from starlette.responses import HTMLResponse, RedirectResponse
+from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .provider import CLIENTS, callback_for, digest
 
@@ -396,6 +396,8 @@ async def connect(request):
 
 
 async def connect_callback(request):
+    if request.method == "HEAD":
+        return Response(status_code=200)
     state = request.app.state
     handle = request.cookies.get(COOKIE, "")
     if not re.fullmatch(r"[a-zA-Z0-9_-]{43}", handle):
@@ -415,12 +417,7 @@ async def connect_callback(request):
         )
         return form(flow, csrf, "Google sign-in was canceled or failed. Try again.")
     code = str(request.query_params.get("code", "")).strip()
-    verifier = await db.fetchval(
-        """update linq_mcp.pending set oauth_verifier=null
-           where handle=$1 and oauth_verifier is not null and user_id is null
-             and expires_at>now() returning oauth_verifier""",
-        key,
-    )
+    verifier = flow["oauth_verifier"]
     if not code or not verifier:
         return form(flow, csrf, "Google sign-in could not be verified. Try again.")
     try:
@@ -431,6 +428,9 @@ async def connect_callback(request):
     except httpx.HTTPError:
         return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
     if result.status_code in (400, 401, 403, 422):
+        await db.execute(
+            "update linq_mcp.pending set oauth_verifier=null where handle=$1", key
+        )
         return form(flow, csrf, "Google sign-in failed. Check your LinQ account.")
     result.raise_for_status()
     session = result.json()
@@ -450,7 +450,7 @@ async def connect_callback(request):
     ):
         return form(flow, csrf, "This account cannot be used for LinQ MCP sign-in.")
     updated = await db.fetchrow(
-        """update linq_mcp.pending set user_id=$1, email_hash=$2
+        """update linq_mcp.pending set user_id=$1, email_hash=$2, oauth_verifier=null
            where handle=$3 and user_id is null and expires_at>now() returning *""",
         UUID(user["id"]),
         keyed(state, "email:" + email),
