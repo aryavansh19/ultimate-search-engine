@@ -128,6 +128,10 @@ def form(flow, csrf, message="", email="", *, password_mode=False):
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M21 12.2c0-.7-.1-1.4-.2-2H12v3.8h5a4.3 4.3 0 0 1-1.9 2.8v2.3h3.1c1.8-1.7 2.8-4.1 2.8-6.9z"/><path d="M12 21c2.5 0 4.6-.8 6.2-2.2l-3.1-2.3c-.8.6-1.9.9-3.1.9-2.4 0-4.4-1.6-5.1-3.8H3.7v2.4A9 9 0 0 0 12 21z"/><path d="M6.9 13.6a5.4 5.4 0 0 1 0-3.2V8H3.7a9 9 0 0 0 0 8l3.2-2.4z"/><path d="M12 6.6c1.4 0 2.6.5 3.6 1.4l2.7-2.7A9 9 0 0 0 3.7 8l3.2 2.4c.7-2.2 2.7-3.8 5.1-3.8z"/></svg>
               Continue with Google
             </button>
+            <button class="secondary" name="action" value="apple" formnovalidate>
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M16.4 12.7c0-2.1 1.7-3.1 1.8-3.2-1-1.4-2.5-1.6-3-1.7-1.3-.1-2.5.8-3.2.8s-1.7-.8-2.7-.7c-1.4 0-2.7.8-3.4 2.1-1.5 2.5-.4 6.2 1 8.2.7 1 1.5 2.1 2.6 2 1 0 1.4-.7 2.7-.7s1.6.7 2.7.7c1.1 0 1.8-1 2.5-2 .8-1.1 1.1-2.2 1.1-2.3-.1 0-2.1-.8-2.1-3.2zM14.3 6.3c.6-.7 1-1.7.9-2.7-.9 0-1.9.6-2.5 1.3-.6.6-1 1.6-.9 2.6 1 .1 1.9-.5 2.5-1.2z"/></svg>
+              Continue with Apple
+            </button>
             <button class="secondary" name="action" value="show_password" formnovalidate>
               <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M14 14a5.5 5.5 0 1 0-4-4l-7 7v4h4v-3h3v-2z"/>
                 <circle cx="16" cy="8" r="1"/></svg>
@@ -226,7 +230,7 @@ async def connect(request):
         await db.execute("delete from linq_mcp.pending where handle=$1", key)
         return finish(flow, error="access_denied")
     if (
-        action == "google"
+        action in ("google", "apple")
         and flow["email_hash"] is None
         and not flow["user_id"]
     ):
@@ -250,7 +254,7 @@ async def connect(request):
         auth_base = str(state.auth.base_url).rstrip("/")
         target = f"{auth_base}/authorize?" + urlencode(
             {
-                "provider": "google",
+                "provider": action,
                 "redirect_to": f"{state.origin}/connect/callback",
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",

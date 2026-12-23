@@ -159,6 +159,22 @@ class ConnectGoogleOAuthTests(unittest.TestCase):
         self.assertIsNotNone(m)
         return m.group(1)
 
+    def test_apple_pkce_redirect(self):
+        client = self._build()
+        csrf = self._start_flow(client)
+
+        go = client.post(
+            "/connect",
+            data={"csrf": csrf, "action": "apple"},
+            headers={"Origin": ORIGIN},
+            follow_redirects=False,
+        )
+        self.assertEqual(go.status_code, 303)
+        qs = parse_qs(urlsplit(go.headers["location"]).query)
+        self.assertEqual(qs["provider"], ["apple"])
+        self.assertEqual(qs["redirect_to"], [ORIGIN + "/connect/callback"])
+        self.assertEqual(qs["code_challenge_method"], ["S256"])
+
     def test_google_pkce_happy_path_and_local_logout(self):
         client = self._build()
         csrf = self._start_flow(client)
