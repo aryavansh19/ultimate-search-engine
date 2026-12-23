@@ -1,4 +1,6 @@
 .venv/
+deploy/mcp/supabase/.temp/
+deploy/mcp/edge/.wrangler/
 __pycache__/
 *.py[cod]
 .env

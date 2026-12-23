@@ -20,10 +20,11 @@ tier 3 is for.
 from __future__ import annotations
 
 import json
+import os
 import re
 import xml.etree.ElementTree as ET
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -66,7 +67,7 @@ _INSTAGRAM_EMBED_UA = (
 # fact that the URL needs a better tier. Verified live: a Reddit post fetched
 # server-side returns 200 with an 8 KB shell whose only metadata is `<title>Reddit`.
 _JUNK_TITLES = {
-    "reddit", "instagram", "tiktok", "x", "twitter", "linkedin", "facebook",
+    "reddit", "reddit - the heart of the internet", "instagram", "tiktok", "tiktok - make your day", "x", "twitter", "linkedin", "facebook",
     "youtube", "login", "log in", "sign in", "just a moment", "just a moment...",
     "access denied", "attention required!", "are you a robot?", "robot check",
     "security check", "page not found", "error", "forbidden", "captcha",
@@ -81,6 +82,8 @@ _BLOCK_MARKERS = (
     "px-captcha",
     "please enable javascript and cookies",
     "checking if the site connection is secure",
+    "you've been blocked by network security",
+    "or use your developer token",
 )
 
 
@@ -122,10 +125,15 @@ def _medium_feed_url(canonical_url: str) -> str | None:
     return None
 
 
+def _extract_reddit_post_id(url: str) -> str | None:
+    match = re.search(r"/comments/([a-z0-9]+)/?", urlparse(url).path, re.I)
+    return match.group(1) if match else None
+
+
 def _looks_blocked(html: str, title: str | None) -> bool:
     if title and title.strip().lower().strip(" .|-") in _JUNK_TITLES:
         return True
-    lowered = html[:20_000].lower()
+    lowered = html.lower()
     return any(marker in lowered for marker in _BLOCK_MARKERS)
 
 
@@ -138,6 +146,16 @@ class OpenGraphExtractor(Extractor):
         notes: list[str] = []
 
         if target.platform is Platform.REDDIT:
+            post_id = _extract_reddit_post_id(target.canonical_url)
+            if post_id:
+                monid_fields = self._fetch_monid_reddit_fields(post_id)
+                if monid_fields:
+                    envelope = target.envelope(self.tier, **monid_fields)
+                    envelope.tier = self.tier
+                    envelope.extractor_note = "monid reddit"
+                    if envelope.media_kind is MediaKind.UNKNOWN:
+                        envelope.media_kind = MediaKind.TEXT
+                    return envelope
             envelope = self._from_reddit_json(target)
             if envelope:
                 notes.append("reddit .json")
@@ -176,15 +194,48 @@ class OpenGraphExtractor(Extractor):
         return envelope
 
     # ------------------------------------------------------------------ oEmbed
+    def _resolve_reddit_short_url(self, url: str) -> str:
+        """Resolve Reddit mobile share links (`/r/.../s/...`) to their canonical post URL.
+
+        Reddit's oEmbed endpoint rejects unresolved `/s/` URLs with HTTP 400, and
+        bare `reddit.com` `/s/` links can take two hops (`reddit.com` -> `www.reddit.com` -> `/comments/`).
+        """
+        if "/s/" not in urlparse(url).path:
+            return url
+        try:
+            headers = {"User-Agent": "LinQ-Bookmark-App/1.0"}
+            current = url
+            with httpx.Client(follow_redirects=False, timeout=self.config.http_timeout) as client:
+                for _ in range(5):
+                    if "/s/" not in urlparse(current).path:
+                        break
+                    response = client.head(current, headers=headers)
+                    if response.status_code not in (301, 302, 303, 307, 308):
+                        response = client.get(current, headers=headers)
+                    location = response.headers.get("location")
+                    if not location:
+                        break
+                    nxt = urljoin(current, location).split("?", 1)[0]
+                    assert_public_url(nxt)
+                    current = nxt
+            return current
+        except Exception:
+            return url
+
     def _from_oembed(self, target: ExtractionTarget) -> dict[str, Any]:
         endpoint = _OEMBED_ENDPOINTS.get(target.platform)
         if not endpoint:
             return {}
+        oembed_url = (
+            self._resolve_reddit_short_url(target.canonical_url)
+            if target.platform is Platform.REDDIT
+            else target.canonical_url
+        )
         try:
             client = get_shared_client()
             response = client.get(
                 endpoint,
-                params={"url": target.canonical_url, "format": "json"},
+                params={"url": oembed_url, "format": "json"},
                 headers={"User-Agent": self.config.user_agent},
                 timeout=self.config.http_timeout,
             )
@@ -478,6 +529,72 @@ class OpenGraphExtractor(Extractor):
         envelope = target.envelope(self.tier, **fields)
         return envelope if envelope.is_usable() else None
 
+    def _fetch_monid_reddit_fields(self, post_id: str) -> dict[str, Any]:
+        """Fetch structured Reddit post data (including full body) via Monid's free sft endpoint."""
+        api_key = os.getenv("MONID_API_KEY", "").strip()
+        if not api_key or not post_id:
+            return {}
+        clean_id = post_id.removeprefix("t3_")
+        try:
+            with httpx.Client(timeout=20.0) as client:
+                response = client.post(
+                    "https://api.monid.ai/v1/run",
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "provider": "sft",
+                        "endpoint": "/free/reddit/post",
+                        "input": {"post": clean_id},
+                    },
+                )
+            if response.status_code != 200:
+                return {}
+            data = (response.json() or {}).get("output") or {}
+            if not isinstance(data, dict):
+                return {}
+            author_obj = data.get("author")
+            author = to_str(author_obj.get("handle")) if isinstance(author_obj, dict) else to_str(author_obj)
+            sub = to_str(data.get("subreddit"))
+            title = clean_text(to_str(data.get("title")))
+            body = clean_text(to_str(data.get("text")))
+            fields: dict[str, Any] = {
+                "title": title,
+                "author": author,
+                "article_text": body,
+                "thumbnail_url": to_str(data.get("thumbnailUrl")),
+                "like_count": to_int(data.get("likes")),
+                "comment_count": to_int(data.get("comments")),
+                "published_at": to_datetime(data.get("postedAt")),
+            }
+            if sub:
+                fields["platform_tags"] = [sub.lower()]
+            parts = [p for p in [f"Reddit post in r/{sub}" if sub else None, f"by u/{author}" if author else None, title] if p]
+            if parts:
+                fields["caption"] = " — ".join(parts)
+            return {k: v for k, v in fields.items() if v not in (None, "", [])}
+        except Exception:
+            return {}
+
+    def _fetch_via_zenrows(self, url: str) -> str:
+        """Fetch anti-bot-protected pages (e.g. Reddit) via ZenRows when free tiers are blocked."""
+        api_key = os.getenv("ZENROWS_API_KEY", "").strip()
+        if not api_key:
+            return ""
+        try:
+            assert_public_url(url)
+            with httpx.Client(timeout=35.0) as client:
+                response = client.get(
+                    "https://api.zenrows.com/v1/",
+                    params={"url": url, "apikey": api_key, "mode": "auto"},
+                )
+            if response.status_code == 200 and response.text:
+                return response.text[:_MAX_BYTES]
+        except Exception:
+            pass
+        return ""
+
     # -------------------------------------------------------------------- HTML
     def _from_html(self, target: ExtractionTarget) -> dict[str, Any]:
         try:
@@ -524,12 +641,27 @@ class OpenGraphExtractor(Extractor):
         # Stage 2 anti-bot rescue: Stealth headless reader proxy with DOM wait selector
         if blocked:
             reader_data = self._from_reader_proxy(target.canonical_url)
-            if reader_data and reader_data.get("article_text"):
+            reader_text = (reader_data or {}).get("article_text") or ""
+            if reader_data and reader_text and not _looks_blocked(reader_text, to_str(reader_data.get("title"))):
                 return {
                     "title": reader_data.get("title"),
                     "caption": reader_data.get("caption"),
-                    "article_text": reader_data.get("article_text"),
+                    "article_text": reader_text,
                 }
+
+        # Stage 3 anti-bot rescue: ZenRows (only runs when all free tiers are blocked)
+        if blocked:
+            html_zenrows = self._fetch_via_zenrows(target.canonical_url)
+            if html_zenrows:
+                meta_zenrows = parse_meta(html_zenrows, base_url=target.canonical_url)
+                has_shreddit_post = "<shreddit-post" in html_zenrows.lower()
+                if has_shreddit_post or not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title"))):
+                    html = html_zenrows
+                    final_url = target.canonical_url
+                    meta = meta_zenrows
+                    blocked = False
+
+        if blocked:
             return {}
 
         fields: dict[str, Any] = {
@@ -558,6 +690,36 @@ class OpenGraphExtractor(Extractor):
                     fields["title"] = reader_data["title"]
                 if not fields.get("caption") and reader_data.get("caption"):
                     fields["caption"] = reader_data["caption"]
+
+        if target.platform is Platform.REDDIT and html and "<shreddit-post" in html.lower():
+            from html import unescape as _unescape
+
+            sh_match = re.search(r"<shreddit-post\b([^>]*)>", html, re.I | re.S)
+            if sh_match:
+                attrs = sh_match.group(1)
+                def _attr(name: str) -> str | None:
+                    m = re.search(rf'{name}="([^"]+)"', attrs, re.I)
+                    return clean_text(_unescape(m.group(1))) if m else None
+                sh_title = _attr("post-title")
+                sh_author = _attr("author")
+                sh_sub = _attr("subreddit-prefixed-name")
+                sh_href = _attr("content-href")
+                sh_permalink = _attr("permalink") or ""
+                sh_post_id = _attr("id") or _extract_reddit_post_id(sh_permalink)
+                if sh_title:
+                    fields["title"] = sh_title
+                if sh_author:
+                    fields["author"] = sh_author
+                if sh_href and sh_href.startswith(("http://", "https://")) and "reddit.com" not in sh_href:
+                    fields["media_url"] = sh_href
+                parts = [p for p in [f"Reddit post in {sh_sub}" if sh_sub else None, f"by u/{sh_author}" if sh_author else None, sh_title] if p]
+                if parts:
+                    fields["caption"] = " — ".join(parts) if sh_title else " ".join(parts)
+                # Upgrade /s/ links with Monid's free structured post body once ID is resolved.
+                if sh_post_id:
+                    monid_fields = self._fetch_monid_reddit_fields(sh_post_id)
+                    if monid_fields:
+                        fields.update(monid_fields)
 
         if article:
             fields["article_text"] = article

@@ -11,6 +11,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from quota import load_gemini_api_keys_from_env
+
 from dotenv import load_dotenv
 
 # override=True on purpose. python-dotenv defaults to leaving pre-existing OS
@@ -28,6 +30,9 @@ load_dotenv(override=True)
 # but returns 404 "no longer available to new users" on a real request, so the cheapest
 # published rate is not actually reachable on a new key.
 DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
+DEFAULT_TEXT_FALLBACK = "gemini-3.1-flash-lite"
+DEFAULT_TEXT_TERTIARY = "gemini-3.8-flash"
+DEFAULT_TEXT_QUATERNARY = "gemini-2.5-flash"
 # Measured on a real 60-second clipped YouTube request:
 #
 #   gemini-3.7-flash        timed out / 503 on every attempt
@@ -78,11 +83,14 @@ def _bool(name: str, default: bool) -> bool:
 @dataclass(slots=True)
 class EnrichmentConfig:
     api_key: str | None = None
+    api_keys: tuple[str, ...] = ()
     api_base: str = GEMINI_API_BASE
     text_model: str = DEFAULT_TEXT_MODEL
     media_model: str = DEFAULT_MEDIA_MODEL
     media_fallback_model: str | None = DEFAULT_MEDIA_FALLBACK
-    text_fallback_model: str | None = "gemini-3.1-flash-lite"
+    text_fallback_model: str | None = DEFAULT_TEXT_FALLBACK
+    text_tertiary_model: str | None = DEFAULT_TEXT_TERTIARY
+    text_quaternary_model: str | None = DEFAULT_TEXT_QUATERNARY
 
     store_path: Path = Path("data/extractor_cache.sqlite3")
     request_timeout: float = 120.0
@@ -141,16 +149,14 @@ class EnrichmentConfig:
 
     @property
     def has_api_key(self) -> bool:
-        return bool(self.api_key)
+        return bool(self.api_keys or self.api_key)
 
     @classmethod
     def from_env(cls) -> EnrichmentConfig:
+        keys = tuple(load_gemini_api_keys_from_env())
         return cls(
-            api_key=(
-                os.getenv("GEMINI_API_KEY")
-                or os.getenv("GOOGLE_API_KEY")
-                or None
-            ),
+            api_key=keys[0] if keys else None,
+            api_keys=keys,
             api_base=os.getenv("GEMINI_API_BASE", GEMINI_API_BASE).rstrip("/"),
             text_model=os.getenv("ENRICH_TEXT_MODEL", DEFAULT_TEXT_MODEL),
             media_model=os.getenv("ENRICH_MEDIA_MODEL", DEFAULT_MEDIA_MODEL),
@@ -158,7 +164,13 @@ class EnrichmentConfig:
                 os.getenv("ENRICH_MEDIA_FALLBACK", DEFAULT_MEDIA_FALLBACK) or None
             ),
             text_fallback_model=(
-                os.getenv("ENRICH_TEXT_FALLBACK", "gemini-3.1-flash-lite") or None
+                os.getenv("ENRICH_TEXT_FALLBACK", DEFAULT_TEXT_FALLBACK) or None
+            ),
+            text_tertiary_model=(
+                os.getenv("ENRICH_TEXT_TERTIARY", DEFAULT_TEXT_TERTIARY) or None
+            ),
+            text_quaternary_model=(
+                os.getenv("ENRICH_TEXT_QUATERNARY", DEFAULT_TEXT_QUATERNARY) or None
             ),
             store_path=Path(
                 os.getenv("EXTRACTOR_CACHE_PATH", "data/extractor_cache.sqlite3")
