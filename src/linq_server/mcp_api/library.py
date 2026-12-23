@@ -89,7 +89,7 @@ async def bind(conn: asyncpg.Connection, principal: Principal) -> bool:
     await conn.execute(
         """select set_config('linq.subject', $1, true), set_config('linq.client_id', $2, true),
                   set_config('linq.grant_id', $3, true), set_config('TimeZone', '0', true),
-                  set_config('statement_timeout', '800ms', true)""",
+                  set_config('statement_timeout', '1500ms', true)""",
         str(principal.subject),
         principal.client,
         str(principal.grant),

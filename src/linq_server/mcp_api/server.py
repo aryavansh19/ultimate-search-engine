@@ -83,9 +83,9 @@ def server(settings, pool):
             principal = ctx.request.scope["linq_principal"]
             # Allow for TLS and authentication on a cold connection. Under
             # contention a full pool should shed load quickly instead.
-            wait = 0.75 if pool.get_size() < pool.get_max_size() else 0.1
+            wait = 1.5 if pool.get_size() < pool.get_max_size() else 0.25
             async with (
-                asyncio.timeout(1.5),
+                asyncio.timeout(4.0),
                 pool.acquire(timeout=wait) as conn,
                 conn.transaction(readonly=True, isolation="repeatable_read"),
             ):
@@ -203,8 +203,8 @@ async def resources(settings):
                 settings.dsn,
                 min_size=0,
                 max_size=4,
-                timeout=1,
-                command_timeout=1,
+                timeout=2,
+                command_timeout=3,
                 statement_cache_size=0,
                 ssl=ssl.create_default_context(),
             )
