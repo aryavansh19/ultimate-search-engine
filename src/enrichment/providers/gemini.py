@@ -116,6 +116,7 @@ class GeminiProvider(EnrichmentProvider):
             prompt = build_media_prompt(
                 document, envelope.platform.value, envelope.canonical_url,
                 envelope.duration_s,
+                max_chars=self.config.max_text_chars,
             )
             parts = [{"text": prompt}, *parts]
         else:
@@ -127,12 +128,16 @@ class GeminiProvider(EnrichmentProvider):
             ]
             note = "text only"
             prompt = build_text_prompt(
-                document, envelope.platform.value, envelope.canonical_url
+                document, envelope.platform.value, envelope.canonical_url,
+                max_chars=self.config.max_text_chars,
             )
             parts = [{"text": prompt}]
 
         payload = self._request_body(parts, mode)
-        model, data = self._generate(candidates, payload, pinned_slot=pinned_slot)
+        stage = "media" if mode is EnrichmentMode.MEDIA else "metadata"
+        model, data = self._generate(
+            candidates, payload, pinned_slot=pinned_slot, telemetry_stage=stage
+        )
         if model != candidates[0]:
             note = f"{note}; fell back from {candidates[0]}"
 
@@ -190,6 +195,8 @@ class GeminiProvider(EnrichmentProvider):
         payload: dict,
         *,
         pinned_slot: GeminiKeySlot | None = None,
+        telemetry_feature: str = "search_enrichment",
+        telemetry_stage: str | None = None,
     ) -> tuple[str, dict]:
         """Call the first model that is actually reachable.
 
@@ -212,6 +219,8 @@ class GeminiProvider(EnrichmentProvider):
                     payload,
                     attempts=attempts,
                     pinned_slot=pinned_slot,
+                    telemetry_feature=telemetry_feature,
+                    telemetry_stage=telemetry_stage,
                 )
             except ModelUnavailable as exc:
                 last = exc
@@ -331,7 +340,10 @@ class GeminiProvider(EnrichmentProvider):
         attempts: int = 3,
         *,
         pinned_slot: GeminiKeySlot | None = None,
+        telemetry_feature: str = "search_enrichment",
+        telemetry_stage: str | None = None,
     ) -> dict:
+        stage = telemetry_stage or ("media" if pinned_slot is not None else "metadata")
         url = f"{self.config.api_base}/{path}"
         model_name = path.removeprefix("models/").split(":", 1)[0]
         if "gemini-2.5" in model_name and "generationConfig" in payload:
@@ -377,7 +389,8 @@ class GeminiProvider(EnrichmentProvider):
                         prompt_tokens=prompt_tokens,
                         candidates_tokens=candidates_tokens,
                         total_tokens=tokens,
-                        stage="media" if pinned_slot is not None else "metadata",
+                        stage=stage,
+                        feature=telemetry_feature,
                     )
                     return data
                 body = " ".join(response.text.split())[:240]
@@ -409,7 +422,8 @@ class GeminiProvider(EnrichmentProvider):
                     error_message=_redact(last_error, last_key),
                     is_fallback=True,
                     fallback_reason=f"HTTP {response.status_code}",
-                    stage="media" if pinned_slot is not None else "metadata",
+                    stage=stage,
+                    feature=telemetry_feature,
                 )
 
                 if response.status_code in _MODEL_UNAVAILABLE_STATUSES:
@@ -432,7 +446,8 @@ class GeminiProvider(EnrichmentProvider):
                     error_message=_redact(last_error, last_key),
                     is_fallback=True,
                     fallback_reason=type(exc).__name__,
-                    stage="media" if pinned_slot is not None else "metadata",
+                    stage=stage,
+                    feature=telemetry_feature,
                 )
                 delay = 1.5 * (attempt + 1)
             # Rate limits and 5xx are worth a short backoff; anything else is not.

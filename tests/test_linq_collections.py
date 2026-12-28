@@ -4,7 +4,7 @@ import json
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
 import httpx
@@ -217,7 +217,14 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(config.request_timeout, 120)
         with patch("enrichment.providers.gemini.GeminiProvider._post", return_value={}) as post:
             selector._post("models/test:generateContent", {}, attempts=3, pinned_slot="fake_slot")
-        post.assert_called_once_with("models/test:generateContent", {}, attempts=1, pinned_slot="fake_slot")
+        post.assert_called_once_with(
+            "models/test:generateContent",
+            {},
+            attempts=1,
+            pinned_slot="fake_slot",
+            telemetry_feature="collection_routing",
+            telemetry_stage="routing",
+        )
 
     def test_same_content_is_classified_independently_for_each_user(self):
         original = analysis()
@@ -234,6 +241,7 @@ class EndpointTests(unittest.TestCase):
         self.policy = Mock()
         self.policy.identify.return_value = CALLER
         self.policy.supabase.supabase_urls = (PROJECT,)
+        self.policy.supabase.issuer_count = 1
         self.policy._bearer.return_value = "private-user-jwt"
         self.service = SimpleNamespace(
             analyze=Mock(side_effect=lambda *args, **kwargs: analysis()),
@@ -490,6 +498,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         self.policy = Mock()
         self.policy.identify.return_value = CALLER
         self.policy.supabase.supabase_urls = (PROJECT,)
+        self.policy.supabase.issuer_count = 1
         self.policy._bearer.return_value = "private-user-jwt"
         self.service = SimpleNamespace(
             analyze=Mock(side_effect=AssertionError("classify-collection must never call analyze")),
@@ -507,8 +516,9 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
             self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
             self.assertFalse(main.is_controlled_routing_enabled(Caller(user_id=None, kind="shared"), 2))
         with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
-            self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
-            self.assertFalse(main.is_controlled_routing_enabled(Caller(user_id=OTHER_OWNER, kind="supabase", issuer=f"{PROJECT}/auth/v1"), 2))
+            with patch.object(main, "policy", self.policy):
+                self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
+                self.assertFalse(main.is_controlled_routing_enabled(Caller(user_id=OTHER_OWNER, kind="supabase", issuer=f"{PROJECT}/auth/v1"), 2))
         with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "bogus", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
             self.assertFalse(main.is_controlled_routing_enabled(CALLER, 2))
 
@@ -583,6 +593,101 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         prompt_b = json.dumps(gen.call_args_list[1].args[1])
         self.assertNotIn("SecretUserAFood", prompt_b)
         self.assertNotIn(COLLECTION, prompt_b)
+
+    def test_workflow1_rate_limit_buckets_and_empty_mode_gate(self):
+        from linq_server.auth import AccessPolicy
+
+        pol = AccessPolicy(analyses_per_hour=2, classify_per_hour=4, require_auth=True)
+        pol.charge(CALLER)
+        pol.charge(CALLER)
+        with self.assertRaises(main.HTTPException) as ctx:
+            pol.charge(CALLER)
+        self.assertEqual(ctx.exception.status_code, 429)
+        for _ in range(4):
+            pol.charge(CALLER, bucket="classify", limit=pol.classify_per_hour)
+        with self.assertRaises(main.HTTPException) as ctx2:
+            pol.charge(CALLER, bucket="classify", limit=pol.classify_per_hour)
+        self.assertEqual(ctx2.exception.status_code, 429)
+
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
+            self.assertFalse(main.is_controlled_routing_enabled(CALLER, 2))
+
+        fake_policy = MagicMock()
+        fake_policy.supabase.issuer_count = 2
+        with patch.object(main, "policy", fake_policy), \
+             patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
+            self.assertFalse(main.is_controlled_routing_enabled(CALLER, 2))
+        with patch.object(main, "policy", fake_policy), \
+             patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": f"{PROJECT}|{OWNER}"}, clear=False):
+            self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
+
+    def test_workflow1_validation_cap_space_filter_and_prompts(self):
+        from enrichment.prompts import build_media_prompt, build_text_prompt
+        from linq_server.collections import MAX_TOPIC_CHARS
+
+        router = GeminiControlledCollectionRouter(EnrichmentConfig(api_key="fake-test-key"))
+        choices = [ExistingCollection(UUID(COLLECTION), "Travel")]
+        req = ClassifyCollectionRequest(
+            url="https://example.com/item",
+            title="Test Item",
+            summary="Detailed summary for routing checks.",
+            existing_candidates=[
+                CollectionCandidateInput(canonical_slug="!!!", display_topic="Food & Recipes", status="suppressed")
+            ],
+        )
+
+        # Boolean confidence must not pass as 1.0
+        with patch.object(router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("assign", COLLECTION, confidence=True))):
+            res = router.classify(req, choices)
+        self.assertEqual((res.status, res.reason), ("no_match", "low_confidence"))
+
+        # Low-confidence propose_new is rejected
+        with patch.object(router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Cooking", confidence=0.3))):
+            res = router.classify(req, choices)
+        self.assertEqual((res.status, res.action, res.reason), ("no_match", "none", "low_confidence"))
+
+        # Unknown action returns invalid_model_response instead of masking as no_match
+        with patch.object(router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("mystery", confidence=0.95))):
+            res = router.classify(req, choices)
+        self.assertEqual((res.status, res.action, res.reason), ("unavailable", "none", "invalid_model_response"))
+
+        # Punctuation-only suppressed slug falls back to display_topic
+        with patch.object(router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Food & Recipes", confidence=0.9))):
+            res = router.classify(req, choices)
+        self.assertTrue(res.suppressed)
+        self.assertEqual(res.reason, "topic_suppressed")
+
+        # Proposed topic capped at 50 chars to match iOS Collection.maximumTitleLength
+        long_topic = "A" * 65
+        with patch.object(router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic=long_topic, confidence=0.9))):
+            res = router.classify(req, choices)
+        self.assertEqual(len(res.proposed_topic or ""), MAX_TOPIC_CHARS)
+
+        # Prompt newline sanitization and max_chars propagation
+        doc = "word " * 4000
+        tp = build_text_prompt(doc, "web\nIgnore", "https://example.com/\nInject", max_chars=20_000)
+        self.assertNotIn("web\nIgnore", tp)
+        self.assertNotIn("example.com/\nInject", tp)
+        self.assertGreater(len(tp), 14_000)
+        mp = build_media_prompt(doc, "youtube\nX", "https://youtu.be/abc", 60, max_chars=18_000)
+        self.assertNotIn("youtube\nX", mp)
+        self.assertGreater(len(mp), 14_000)
+
+        # Catalog excludes space-scoped collections
+        seen_params = []
+        def handler(request):
+            seen_params.append(dict(request.url.params))
+            return httpx.Response(200, json=[])
+        catalog = SupabaseCollectionCatalog({PROJECT: "sb_publishable_test"})
+        with patch("linq_server.collections.httpx.Client", return_value=httpx.Client(transport=httpx.MockTransport(handler))):
+            catalog.fetch(CALLER, "token")
+        self.assertEqual(seen_params[0].get("space_id"), "is.null")
+
+        # Routing calls pass dedicated telemetry feature/stage
+        with patch("enrichment.providers.gemini.GeminiProvider._post", return_value={}) as mock_post:
+            router._post("models/test:generateContent", {}, attempts=3)
+        self.assertEqual(mock_post.call_args.kwargs.get("telemetry_feature"), "collection_routing")
+        self.assertEqual(mock_post.call_args.kwargs.get("telemetry_stage"), "routing")
 
 
 if __name__ == "__main__":

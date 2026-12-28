@@ -32,7 +32,9 @@ from .models import (
 MAX_FORMING_CANDIDATES = 12
 MAX_SAMPLE_TITLES = 2
 MAX_SAMPLE_TITLE_CHARS = 60
+MAX_TOPIC_CHARS = 50
 MIN_ASSIGN_CONFIDENCE = 0.78
+MIN_PROPOSE_CONFIDENCE = 0.72
 
 _EPHEMERAL_HOSTS = frozenset({
     "ixigo.com",
@@ -153,7 +155,7 @@ def cap_forming_candidates(
         ][:MAX_SAMPLE_TITLES]
         bounded.append({
             "slug": canonicalize_topic_slug(candidate.canonical_slug)[:80],
-            "topic": " ".join(candidate.display_topic.split())[:60],
+            "topic": " ".join(candidate.display_topic.split())[:MAX_TOPIC_CHARS],
             "count": candidate.count,
             "titles": titles,
         })
@@ -220,6 +222,7 @@ class SupabaseCollectionCatalog:
                     params = {
                         "select": "id,name,user_id",
                         "user_id": f"eq.{owner}",
+                        "space_id": "is.null",
                         "order": "id.asc",
                         "limit": str(min(self.PAGE_SIZE, self.MAX_COLLECTIONS - len(choices) + 1)),
                     }
@@ -260,6 +263,8 @@ class GeminiCollectionSelector(GeminiProvider):
         super().__init__(replace(config, request_timeout=min(config.request_timeout, 20.0)))
 
     def _post(self, path: str, payload: dict, attempts: int = 3, **kwargs) -> dict:
+        kwargs.setdefault("telemetry_feature", "collection_routing")
+        kwargs.setdefault("telemetry_stage", "routing")
         return super()._post(path, payload, attempts=1, **kwargs)
 
     @staticmethod
@@ -422,6 +427,8 @@ class GeminiControlledCollectionRouter(GeminiProvider):
         super().__init__(replace(config, request_timeout=min(config.request_timeout, 20.0)))
 
     def _post(self, path: str, payload: dict, attempts: int = 3, **kwargs) -> dict:
+        kwargs.setdefault("telemetry_feature", "collection_routing")
+        kwargs.setdefault("telemetry_stage", "routing")
         return super()._post(path, payload, attempts=1, **kwargs)
 
     def classify(
@@ -444,9 +451,10 @@ class GeminiControlledCollectionRouter(GeminiProvider):
 
         candidates = {str(choice.id): choice.name for choice in choices}
         suppressed_slugs = {
-            canonicalize_topic_slug(c.canonical_slug or c.display_topic)
+            slug
             for c in request.existing_candidates
             if c.status == "suppressed"
+            and (slug := canonicalize_topic_slug(c.canonical_slug) or canonicalize_topic_slug(c.display_topic))
         }
         forming_context = cap_forming_candidates(request.existing_candidates)
         prompt_body = {
@@ -465,7 +473,7 @@ class GeminiControlledCollectionRouter(GeminiProvider):
             "contents": [{"role": "user", "parts": [{"text": json.dumps(prompt_body, ensure_ascii=False)}]}],
             "generationConfig": {
                 "temperature": 0,
-                "maxOutputTokens": 192,
+                "maxOutputTokens": 320,
                 "responseMimeType": "application/json",
                 "responseSchema": {
                     "type": "OBJECT",
@@ -513,10 +521,13 @@ class GeminiControlledCollectionRouter(GeminiProvider):
             action = parsed.get("action")
             selected = parsed.get("collection_id")
             raw_conf = parsed.get("confidence", 0.0)
-            try:
-                conf_val = float(raw_conf)
-            except (TypeError, ValueError):
+            if isinstance(raw_conf, bool):
                 conf_val = 0.0
+            else:
+                try:
+                    conf_val = float(raw_conf)
+                except (TypeError, ValueError):
+                    conf_val = 0.0
             confidence = max(0.0, min(1.0, conf_val)) if math.isfinite(conf_val) else 0.0
             short_reason = " ".join(str(parsed.get("reason") or "").split())[:120] or None
             if not is_priced(model) and not short_reason:
@@ -550,7 +561,15 @@ class GeminiControlledCollectionRouter(GeminiProvider):
                 )
 
             if action == "propose_new":
-                topic = " ".join(str(parsed.get("proposed_topic") or "").split())[:60]
+                if confidence < MIN_PROPOSE_CONFIDENCE:
+                    return ClassifyCollectionResponse(
+                        status="no_collections" if not choices else "no_match",
+                        action="none",
+                        confidence=confidence,
+                        reason="low_confidence",
+                        **info,
+                    )
+                topic = " ".join(str(parsed.get("proposed_topic") or "").split())[:MAX_TOPIC_CHARS]
                 slug = canonicalize_topic_slug(topic)
                 if is_banned_topic(topic) or not slug:
                     return ClassifyCollectionResponse(
@@ -576,6 +595,15 @@ class GeminiControlledCollectionRouter(GeminiProvider):
                     canonical_slug=slug,
                     confidence=confidence,
                     reason=short_reason,
+                    **info,
+                )
+
+            if action != "none":
+                return ClassifyCollectionResponse(
+                    status="unavailable",
+                    action="none",
+                    confidence=confidence,
+                    reason="invalid_model_response",
                     **info,
                 )
 

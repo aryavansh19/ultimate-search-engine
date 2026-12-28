@@ -304,12 +304,14 @@ class AccessPolicy:
         supabase_urls: Iterable[str] | None = None,
         supabase_jwt_secret: str | None = None,
         analyses_per_hour: int = 60,
+        classify_per_hour: int = 120,
         require_auth: bool = True,
     ) -> None:
         self.shared_token = shared_token or None
         self.supabase_jwt_secret = supabase_jwt_secret or None
         self.supabase_url = supabase_url or None
         self.analyses_per_hour = analyses_per_hour
+        self.classify_per_hour = classify_per_hour
         self.require_auth = require_auth
         self.supabase = SupabaseTokenVerifier(
             supabase_url=self.supabase_url,
@@ -337,6 +339,7 @@ class AccessPolicy:
             supabase_urls=supabase_urls,
             supabase_jwt_secret=secret or None,
             analyses_per_hour=_int("LINQ_ANALYSES_PER_HOUR", 60),
+            classify_per_hour=_int("LINQ_CLASSIFY_PER_HOUR", 120),
             require_auth=require,
         )
 
@@ -353,6 +356,7 @@ class AccessPolicy:
             "supabase_hs256": bool(self.supabase_jwt_secret),
             "shared_token": bool(self.shared_token),
             "analyses_per_hour": self.analyses_per_hour,
+            "classify_per_hour": self.classify_per_hour,
         }
 
     # ---------------------------------------------------------------------- checking
@@ -399,22 +403,30 @@ class AccessPolicy:
             return raw[7:].strip() or None
         return None
 
-    def charge(self, caller: Caller) -> None:
-        """Count one expensive call against the caller's hourly budget."""
-        if self.analyses_per_hour <= 0:
+    def charge(
+        self,
+        caller: Caller,
+        *,
+        bucket: str = "analyze",
+        limit: int | None = None,
+    ) -> None:
+        """Count one rate-limited call against the caller's hourly bucket budget."""
+        cap = self.analyses_per_hour if limit is None else limit
+        if cap <= 0:
             return
         now = time.monotonic()
         window = 3600.0
+        key = caller.rate_key if bucket == "analyze" else f"{bucket}:{caller.rate_key}"
         with self._lock:
-            hits = self._hits[caller.rate_key]
+            hits = self._hits[key]
             while hits and now - hits[0] > window:
                 hits.popleft()
-            if len(hits) >= self.analyses_per_hour:
+            if len(hits) >= cap:
                 wait = int((window - (now - hits[0])) / 60) + 1
                 raise HTTPException(
                     status_code=429,
                     detail=(
-                        f"Rate limit: {self.analyses_per_hour} analyses per hour. "
+                        f"Rate limit: {cap} {bucket} requests per hour. "
                         f"Try again in about {wait} minute(s)."
                     ),
                 )
