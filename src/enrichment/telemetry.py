@@ -64,6 +64,7 @@ def record_ai_telemetry(
     fallback_reason: str | None = None,
     model_switched: bool = False,
     stage: str | None = None,
+    feature: str = "search_enrichment",
 ) -> None:
     """Fire-and-forget insert into public.ai_api_telemetry without blocking enrichment."""
     cfg = _supabase_telemetry_config()
@@ -71,7 +72,7 @@ def record_ai_telemetry(
         return
     url, service_key = cfg
     row: dict[str, Any] = {
-        "feature": "search_enrichment",
+        "feature": feature,
         "model": model,
         "prompt_tokens": max(0, int(prompt_tokens)),
         "candidates_tokens": max(0, int(candidates_tokens)),

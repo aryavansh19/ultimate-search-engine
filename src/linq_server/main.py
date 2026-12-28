@@ -174,7 +174,7 @@ async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
             status_code=403,
             detail="Collection suggestions require a verified Supabase user and project.",
         )
-    policy.charge(caller)
+    policy.charge(caller, bucket="classify", limit=policy.classify_per_hour)
     svc = _service()
     log.info(
         "[search-pipeline:%s] authenticated caller=%s user_id=%s url=%s "
@@ -239,15 +239,37 @@ def _allowlisted_clustering_users() -> frozenset[str]:
     return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
 
 
+def _is_user_allowlisted(caller: Caller) -> bool:
+    user_id = (caller.user_id or "").lower()
+    issuer = (caller.issuer or "").rstrip("/").lower()
+    allow_plain = policy.supabase.issuer_count <= 1
+    for entry in _allowlisted_clustering_users():
+        if "|" in entry:
+            scoped_issuer, scoped_user = entry.split("|", 1)
+            scoped_issuer = scoped_issuer.strip().rstrip("/").lower()
+            scoped_user = scoped_user.strip().lower()
+            if scoped_user == user_id and issuer in {scoped_issuer, f"{scoped_issuer}/auth/v1"}:
+                return True
+        elif allow_plain and entry == user_id:
+            return True
+    return False
+
+
 def is_controlled_routing_enabled(caller: Caller, routing_version: int) -> bool:
     """Three-layer gate: requires routing_version >= 2, Supabase caller, and mode/allowlist."""
     if routing_version < 2 or caller.kind != "supabase" or not caller.user_id:
         return False
-    mode = (os.getenv("LINQ_COLLECTION_ROUTING_MODE") or "legacy").strip().lower()
+    raw_mode = os.getenv("LINQ_COLLECTION_ROUTING_MODE")
+    if raw_mode is None:
+        mode = "legacy"
+    else:
+        mode = raw_mode.strip().lower()
+        if not mode:
+            return False
     if mode == "controlled":
         return True
     if mode == "legacy":
-        return caller.user_id.lower() in _allowlisted_clustering_users()
+        return _is_user_allowlisted(caller)
     return False
 
 
@@ -281,7 +303,7 @@ async def classify_collection(
             status_code=403,
             detail="Collection classification requires a verified Supabase user and project.",
         )
-    policy.charge(caller)
+    policy.charge(caller, bucket="classify", limit=policy.classify_per_hour)
     svc = _service()
     controlled = is_controlled_routing_enabled(caller, request.routing_version)
 

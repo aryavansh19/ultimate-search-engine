@@ -123,6 +123,7 @@ class SupabaseTokenVerifierTests(unittest.TestCase):
                 "supabase_hs256": False,
                 "shared_token": True,
                 "analyses_per_hour": 60,
+                "classify_per_hour": 120,
             },
         )
 
