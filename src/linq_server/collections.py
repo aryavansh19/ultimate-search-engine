@@ -262,8 +262,8 @@ class GeminiCollectionSelector(GeminiProvider):
         super().__init__(replace(config, request_timeout=min(config.request_timeout, 20.0)))
 
     def _post(self, path: str, payload: dict, attempts: int = 3, **kwargs) -> dict:
-        kwargs.setdefault("telemetry_feature", "collection_routing")
-        kwargs.setdefault("telemetry_stage", "routing")
+        kwargs["telemetry_feature"] = "collection_routing"
+        kwargs["telemetry_stage"] = "routing"
         return super()._post(path, payload, attempts=1, **kwargs)
 
     @staticmethod
@@ -426,8 +426,8 @@ class GeminiControlledCollectionRouter(GeminiProvider):
         super().__init__(replace(config, request_timeout=min(config.request_timeout, 20.0)))
 
     def _post(self, path: str, payload: dict, attempts: int = 3, **kwargs) -> dict:
-        kwargs.setdefault("telemetry_feature", "collection_routing")
-        kwargs.setdefault("telemetry_stage", "routing")
+        kwargs["telemetry_feature"] = "collection_routing"
+        kwargs["telemetry_stage"] = "routing"
         return super()._post(path, payload, attempts=1, **kwargs)
 
     def classify(

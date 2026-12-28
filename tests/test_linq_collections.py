@@ -683,11 +683,66 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
             catalog.fetch(CALLER, "token")
         self.assertNotIn("space_id", seen_params[0])
 
-        # Routing calls pass dedicated telemetry feature/stage
+        # Routing calls override explicit defaults from GeminiProvider._generate.
         with patch("enrichment.providers.gemini.GeminiProvider._post", return_value={}) as mock_post:
-            router._post("models/test:generateContent", {}, attempts=3)
+            router._generate(
+                ["models/test"],
+                {},
+                telemetry_feature="search_enrichment",
+                telemetry_stage="metadata",
+            )
         self.assertEqual(mock_post.call_args.kwargs.get("telemetry_feature"), "collection_routing")
         self.assertEqual(mock_post.call_args.kwargs.get("telemetry_stage"), "routing")
+
+    def test_classify_collection_service_requires_shared_token_and_respects_allowlist(self):
+        from linq_server import main
+        from linq_server.models import ClassifyCollectionResponse
+
+        user_id = str(CALLER.user_id)
+        client = TestClient(main.app)
+        payload = {
+            "user_id": user_id,
+            "issuer": PROJECT,
+            "url": "https://example.com/guide",
+            "title": "Strength Guide",
+            "summary": "A complete strength workout routine.",
+            "routing_version": 2,
+            "existing_collections": [],
+            "existing_candidates": [],
+        }
+
+        with patch.object(main.policy, "identify", return_value=Caller(user_id=user_id, kind="supabase", issuer=PROJECT)):
+            res = client.post("/v1/classify-collection-service", json=payload)
+        self.assertEqual(res.status_code, 403)
+
+        env_off = {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": ""}
+        with (
+            patch.object(main.policy, "identify", return_value=Caller(user_id=None, kind="shared")),
+            patch.object(main.policy, "charge"),
+            patch.dict(os.environ, env_off, clear=False),
+        ):
+            res = client.post("/v1/classify-collection-service", json=payload)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["reason"], "routing_disabled")
+
+        expected = ClassifyCollectionResponse(
+            status="selected", action="propose_new", proposed_topic="Health", canonical_slug="health", confidence=0.9
+        )
+        env_on = {
+            "LINQ_COLLECTION_ROUTING_MODE": "legacy",
+            "LINQ_CLUSTERING_ALLOWLIST_USERS": f"{PROJECT}|{user_id}",
+        }
+        with (
+            patch.object(main.policy, "identify", return_value=Caller(user_id=None, kind="shared")),
+            patch.object(main.policy, "charge"),
+            patch.object(main, "_service", return_value=SimpleNamespace(enrichment_config=EnrichmentConfig(api_key="fake-test-key"))),
+            patch.object(main.GeminiControlledCollectionRouter, "classify", return_value=expected) as mock_classify,
+            patch.dict(os.environ, env_on, clear=False),
+        ):
+            res = client.post("/v1/classify-collection-service", json=payload)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["proposed_topic"], "Health")
+        mock_classify.assert_called_once()
 
 
 if __name__ == "__main__":

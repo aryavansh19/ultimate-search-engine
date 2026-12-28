@@ -35,6 +35,7 @@ from quota import get_all_telemetry
 from .auth import AccessPolicy, Caller
 from .collections import (
     CollectionLookupError,
+    ExistingCollection,
     GeminiCollectionSelector,
     GeminiControlledCollectionRouter,
     SupabaseCollectionCatalog,
@@ -50,6 +51,7 @@ from .models import (
     AnalyzeResponse,
     ClassifyCollectionRequest,
     ClassifyCollectionResponse,
+    ClassifyCollectionServiceRequest,
     CollectionSuggestion,
     EmbedRequest,
     EmbedResponse,
@@ -336,6 +338,49 @@ async def classify_collection(
         "[search-pipeline:%s] classify-collection controlled=%s status=%s action=%s",
         trace_id,
         controlled,
+        result.status,
+        result.action,
+    )
+    return result
+
+
+@app.post("/v1/classify-collection-service", response_model=ClassifyCollectionResponse)
+async def classify_collection_service(
+    request: ClassifyCollectionServiceRequest, http: Request
+) -> ClassifyCollectionResponse:
+    """Service-authenticated classifier used by Supabase enrich-bookmark for closed-app Share Sheet saves."""
+    trace_id = getattr(http.state, "trace_id", "unknown")
+    caller = policy.identify(http)
+    if caller.kind != "shared":
+        raise HTTPException(
+            status_code=403,
+            detail="Service classification requires the shared service token.",
+        )
+    target = Caller(
+        user_id=str(request.user_id),
+        kind="supabase",
+        issuer=request.issuer.rstrip("/"),
+    )
+    policy.charge(target, bucket="classify", limit=policy.classify_per_hour)
+    if not is_controlled_routing_enabled(target, request.routing_version):
+        return ClassifyCollectionResponse(
+            status="no_collections", action="none", reason="routing_disabled"
+        )
+    svc = _service()
+    choices = [
+        ExistingCollection(c.id, c.name)
+        for c in request.existing_collections
+        if c.name.strip()
+    ]
+    result = await run_in_threadpool(
+        lambda: GeminiControlledCollectionRouter(svc.enrichment_config).classify(
+            request, choices
+        )
+    )
+    log.info(
+        "[search-pipeline:%s] classify-collection-service user=%s status=%s action=%s",
+        trace_id,
+        target.user_id,
         result.status,
         result.action,
     )
