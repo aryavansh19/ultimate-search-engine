@@ -252,6 +252,23 @@ class ClassifyCollectionResponse(BaseModel):
     duration_ms: int = 0
 
 
+class ExistingCollectionInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    id: UUID
+    name: str = Field(min_length=1, max_length=120)
+
+
+class ClassifyCollectionServiceRequest(ClassifyCollectionRequest):
+    """Service-authenticated request sent by Supabase enrich-bookmark for Share Sheet saves."""
+
+    user_id: UUID
+    issuer: str = Field(min_length=4, max_length=256)
+    existing_collections: list[ExistingCollectionInput] = Field(
+        default_factory=list, max_length=500
+    )
+
+
 class EmbedRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
