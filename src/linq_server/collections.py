@@ -222,7 +222,6 @@ class SupabaseCollectionCatalog:
                     params = {
                         "select": "id,name,user_id",
                         "user_id": f"eq.{owner}",
-                        "space_id": "is.null",
                         "order": "id.asc",
                         "limit": str(min(self.PAGE_SIZE, self.MAX_COLLECTIONS - len(choices) + 1)),
                     }

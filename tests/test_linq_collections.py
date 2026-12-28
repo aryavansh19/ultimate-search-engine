@@ -673,7 +673,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         self.assertNotIn("youtube\nX", mp)
         self.assertGreater(len(mp), 14_000)
 
-        # Catalog excludes space-scoped collections
+        # Live Supabase stores personal collections under a Personal space_id UUID, not NULL.
         seen_params = []
         def handler(request):
             seen_params.append(dict(request.url.params))
@@ -681,7 +681,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         catalog = SupabaseCollectionCatalog({PROJECT: "sb_publishable_test"})
         with patch("linq_server.collections.httpx.Client", return_value=httpx.Client(transport=httpx.MockTransport(handler))):
             catalog.fetch(CALLER, "token")
-        self.assertEqual(seen_params[0].get("space_id"), "is.null")
+        self.assertNotIn("space_id", seen_params[0])
 
         # Routing calls pass dedicated telemetry feature/stage
         with patch("enrichment.providers.gemini.GeminiProvider._post", return_value={}) as mock_post:
