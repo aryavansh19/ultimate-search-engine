@@ -54,6 +54,11 @@ class AnalyzeRequest(BaseModel):
         default=False,
         description="Suggest one existing collection for the authenticated user. Never creates or assigns collections.",
     )
+    routing_version: int = Field(
+        default=1,
+        ge=1,
+        description="Collection routing contract version. Clients omitting this remain on legacy Build 1 behavior.",
+    )
 
     def has_substantial_content(self) -> bool:
         """Whether the client actually captured content, as opposed to just a label.
@@ -195,6 +200,56 @@ class AnalyzeResponse(BaseModel):
     extraction: ExtractionInfo | None = None
     embedding: EmbeddingBlock | None = None
     collection_suggestion: CollectionSuggestion | None = None
+
+
+class CollectionCandidateInput(BaseModel):
+    """Compact forming or suppressed cluster summary sent for bounded routing."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    canonical_slug: str = Field(min_length=1, max_length=120)
+    display_topic: str = Field(min_length=1, max_length=80)
+    status: Literal["forming", "promoted", "suppressed"] = "forming"
+    count: int = Field(default=0, ge=0)
+    sample_titles: list[str] = Field(default_factory=list)
+
+
+class ClassifyCollectionRequest(BaseModel):
+    """Already-enriched metadata sent to `/v1/classify-collection` (no re-scrape)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    bookmark_id: UUID | None = None
+    url: str = Field(min_length=4, max_length=2048)
+    title: str | None = None
+    summary: str = ""
+    description: str = ""
+    tags: list[str] = Field(default_factory=list)
+    category: str = "other"
+    routing_version: int = Field(default=2, ge=1)
+    existing_candidates: list[CollectionCandidateInput] = Field(
+        default_factory=list, max_length=200
+    )
+
+
+class ClassifyCollectionResponse(BaseModel):
+    """Backward-compatible routing result with optional topic proposal metadata."""
+
+    status: Literal["selected", "no_match", "no_collections", "unavailable"]
+    action: Literal["assign", "propose_new", "none"] = "none"
+    collection_id: UUID | None = None
+    collection_name: str | None = None
+    proposed_topic: str | None = None
+    canonical_slug: str | None = None
+    confidence: float | None = None
+    reason: str | None = None
+    suppressed: bool = False
+    provider: str | None = None
+    model: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0
 
 
 class EmbedRequest(BaseModel):

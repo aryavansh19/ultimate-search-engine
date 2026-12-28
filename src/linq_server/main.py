@@ -32,10 +32,11 @@ from fastapi.responses import JSONResponse
 
 from quota import get_all_telemetry
 
-from .auth import AccessPolicy
+from .auth import AccessPolicy, Caller
 from .collections import (
     CollectionLookupError,
     GeminiCollectionSelector,
+    GeminiControlledCollectionRouter,
     SupabaseCollectionCatalog,
 )
 from .diagnostics import (
@@ -47,6 +48,8 @@ from .diagnostics import (
 from .models import (
     AnalyzeRequest,
     AnalyzeResponse,
+    ClassifyCollectionRequest,
+    ClassifyCollectionResponse,
     CollectionSuggestion,
     EmbedRequest,
     EmbedResponse,
@@ -227,6 +230,92 @@ async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
         len(result.details),
         len(result.tags),
         sum(len(values) for values in result.entities.model_dump().values()),
+    )
+    return result
+
+
+def _allowlisted_clustering_users() -> frozenset[str]:
+    raw = os.getenv("LINQ_CLUSTERING_ALLOWLIST_USERS") or ""
+    return frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+
+
+def is_controlled_routing_enabled(caller: Caller, routing_version: int) -> bool:
+    """Three-layer gate: requires routing_version >= 2, Supabase caller, and mode/allowlist."""
+    if routing_version < 2 or caller.kind != "supabase" or not caller.user_id:
+        return False
+    mode = (os.getenv("LINQ_COLLECTION_ROUTING_MODE") or "legacy").strip().lower()
+    if mode == "controlled":
+        return True
+    if mode == "legacy":
+        return caller.user_id.lower() in _allowlisted_clustering_users()
+    return False
+
+
+def _legacy_classify_response(
+    request: ClassifyCollectionRequest, suggestion: CollectionSuggestion
+) -> ClassifyCollectionResponse:
+    return ClassifyCollectionResponse(
+        status=suggestion.status,
+        action="assign" if suggestion.status == "selected" else "none",
+        collection_id=suggestion.collection_id,
+        collection_name=suggestion.collection_name,
+        reason=suggestion.reason,
+        provider=suggestion.provider,
+        model=suggestion.model,
+        input_tokens=suggestion.input_tokens,
+        output_tokens=suggestion.output_tokens,
+        cost_usd=suggestion.cost_usd,
+        duration_ms=suggestion.duration_ms,
+    )
+
+
+@app.post("/v1/classify-collection", response_model=ClassifyCollectionResponse)
+async def classify_collection(
+    request: ClassifyCollectionRequest, http: Request
+) -> ClassifyCollectionResponse:
+    """Classify already-enriched bookmark metadata without re-scraping or touching shared cache."""
+    trace_id = getattr(http.state, "trace_id", "unknown")
+    caller = policy.identify(http)
+    if caller.kind != "supabase" or not caller.user_id or not caller.issuer:
+        raise HTTPException(
+            status_code=403,
+            detail="Collection classification requires a verified Supabase user and project.",
+        )
+    policy.charge(caller)
+    svc = _service()
+    controlled = is_controlled_routing_enabled(caller, request.routing_version)
+
+    def run_classify() -> ClassifyCollectionResponse:
+        try:
+            catalog = SupabaseCollectionCatalog.from_env(policy.supabase.supabase_urls)
+            token = policy._bearer(http) or http.headers.get("x-access-token") or ""
+            choices = catalog.fetch(caller, token)
+        except CollectionLookupError:
+            return ClassifyCollectionResponse(
+                status="unavailable", action="none", reason="lookup_unavailable"
+            )
+        if controlled:
+            router = GeminiControlledCollectionRouter(svc.enrichment_config)
+            return router.classify(request, choices)
+        stub = AnalyzeResponse(
+            url=request.url,
+            url_hash="classify-only",
+            title=request.title,
+            summary=request.summary,
+            description=request.description,
+            tags=list(request.tags),
+            category=request.category,
+        )
+        suggestion = GeminiCollectionSelector(svc.enrichment_config).select(stub, choices)
+        return _legacy_classify_response(request, suggestion)
+
+    result = await run_in_threadpool(run_classify)
+    log.info(
+        "[search-pipeline:%s] classify-collection controlled=%s status=%s action=%s",
+        trace_id,
+        controlled,
+        result.status,
+        result.action,
     )
     return result
 

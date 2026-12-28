@@ -22,6 +22,9 @@ from __future__ import annotations
 #    props ("Apple Watch", "baking soda box") which still failed queries about what was
 #    done with them ("apple watch on leg").
 PROMPT_VERSION = 4
+DEFAULT_MAX_DOCUMENT_CHARS = 12_000
+HARD_MAX_DOCUMENT_CHARS = 24_000
+MAX_PROMPT_URL_CHARS = 2_048
 
 SYSTEM_INSTRUCTION = """\
 You are an expert search-indexing intelligence for a personal knowledge engine. Your output \
@@ -72,12 +75,13 @@ rather than hallucinating details.
 
 def build_text_prompt(document: str, platform: str, url: str) -> str:
     """Prompt for the cheap path: metadata, caption, transcript, article text."""
+    bounded_doc = trim_document(document, DEFAULT_MAX_DOCUMENT_CHARS)
     return (
         f"Index this saved link.\n\n"
-        f"Platform: {platform}\n"
-        f"URL: {url}\n\n"
+        f"Platform: {platform[:64]}\n"
+        f"URL: {url[:MAX_PROMPT_URL_CHARS]}\n\n"
         f"Available content:\n"
-        f"----\n{document}\n----\n\n"
+        f"----\n{bounded_doc}\n----\n\n"
         f"Produce the JSON object."
     )
 
@@ -93,16 +97,17 @@ def build_media_prompt(
     for no benefit.
     """
     length = f"{duration_s:.0f} seconds" if duration_s else "unknown length"
+    bounded_doc = trim_document(document, DEFAULT_MAX_DOCUMENT_CHARS)
     text_block = (
         f"Text metadata already extracted (may be incomplete or absent):\n"
-        f"----\n{document}\n----\n\n"
-        if document.strip()
+        f"----\n{bounded_doc}\n----\n\n"
+        if bounded_doc.strip()
         else "No text metadata was available for this item.\n\n"
     )
     return (
         f"Index this saved link. The media is attached.\n\n"
-        f"Platform: {platform}\n"
-        f"URL: {url}\n"
+        f"Platform: {platform[:64]}\n"
+        f"URL: {url[:MAX_PROMPT_URL_CHARS]}\n"
         f"Length: {length}\n\n"
         f"{text_block}"
         f"Watch and listen to the attached media all the way through. Work through it "
@@ -120,12 +125,13 @@ def trim_document(document: str, max_chars: int) -> str:
     Transcripts are the usual offender. Cutting cleanly matters because the tail of a
     truncated sentence reads as content to the model and can seed a wrong tag.
     """
-    if len(document) <= max_chars:
+    effective_max = min(max(1, max_chars), HARD_MAX_DOCUMENT_CHARS)
+    if len(document) <= effective_max:
         return document
 
-    window = document[:max_chars]
+    window = document[:effective_max]
     for boundary in ("\n\n", ". ", "\n", " "):
         cut = window.rfind(boundary)
-        if cut > max_chars * 0.6:
+        if cut > effective_max * 0.6:
             return window[:cut].rstrip() + "\n[...truncated]"
     return window.rstrip() + "\n[...truncated]"

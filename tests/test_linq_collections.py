@@ -11,16 +11,39 @@ import httpx
 from fastapi.testclient import TestClient
 
 from enrichment.config import EnrichmentConfig
+from enrichment.prompts import (
+    DEFAULT_MAX_DOCUMENT_CHARS,
+    HARD_MAX_DOCUMENT_CHARS,
+    MAX_PROMPT_URL_CHARS,
+    PROMPT_VERSION,
+    build_media_prompt,
+    build_text_prompt,
+    trim_document,
+)
 from enrichment.providers.base import ProviderError
 from enrichment.providers.gemini import ModelUnavailable
+from enrichment.schema import Enrichment
 from linq_server.auth import Caller
 from linq_server.collections import (
     CollectionLookupError,
     ExistingCollection,
     GeminiCollectionSelector,
+    GeminiControlledCollectionRouter,
+    MAX_FORMING_CANDIDATES,
+    MAX_SAMPLE_TITLES,
+    MAX_SAMPLE_TITLE_CHARS,
     SupabaseCollectionCatalog,
+    canonicalize_topic_slug,
+    cap_forming_candidates,
+    is_banned_topic,
+    should_skip_collection_routing,
 )
-from linq_server.models import AnalyzeRequest, AnalyzeResponse
+from linq_server.models import (
+    AnalyzeRequest,
+    AnalyzeResponse,
+    ClassifyCollectionRequest,
+    CollectionCandidateInput,
+)
 from linq_server import main
 
 
@@ -301,6 +324,265 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(str(result.collection_id), COLLECTION)
         self.assertEqual(result.collection_name, "Games")
         self.assertEqual(result.reason, "heuristic_fallback")
+
+
+def routing_model_response(
+    action: str,
+    collection_id: str = "NONE",
+    proposed_topic: str = "",
+    confidence: object = 0.9,
+    reason: str = "clear topical match",
+) -> dict:
+    return {
+        "candidates": [{
+            "content": {
+                "parts": [{
+                    "text": json.dumps({
+                        "action": action,
+                        "collection_id": collection_id,
+                        "proposed_topic": proposed_topic,
+                        "confidence": confidence,
+                        "reason": reason,
+                    })
+                }]
+            }
+        }],
+        "usageMetadata": {"promptTokenCount": 420, "candidatesTokenCount": 32, "thoughtsTokenCount": 4},
+    }
+
+
+class PromptCapAndPreGateTests(unittest.TestCase):
+    def test_prompt_version_unchanged_and_inputs_hard_capped(self):
+        self.assertEqual(PROMPT_VERSION, 4)
+        huge = "alpha beta gamma. " * 60_000  # ~1,080,000 chars
+        self.assertLessEqual(len(trim_document(huge, 500_000)), HARD_MAX_DOCUMENT_CHARS + 32)
+        huge_url = "https://example.com/" + ("x" * 5000)
+        text_prompt = build_text_prompt(huge, "web" * 40, huge_url)
+        media_prompt = build_media_prompt(huge, "youtube" * 40, huge_url, 60.0)
+        self.assertLess(len(text_prompt), DEFAULT_MAX_DOCUMENT_CHARS + MAX_PROMPT_URL_CHARS + 300)
+        self.assertLess(len(media_prompt), DEFAULT_MAX_DOCUMENT_CHARS + MAX_PROMPT_URL_CHARS + 800)
+
+    def test_pre_gate_skips_empty_eval_flags_and_ephemeral_urls(self):
+        for url in (
+            "https://vikaspedia.in/e-governance/digital-india",
+            "https://www.swiggy.com/city/bengaluru",
+            "https://www.ixigo.com/flight-status/ai-101",
+        ):
+            with self.subTest(empty_title_url=url):
+                self.assertEqual(should_skip_collection_routing("", "", url), (True, "insufficient_content"))
+        for url in (
+            "https://www.ixigo.com/flight-status/ai-101",
+            "https://www.confirmtkt.com/pnr-status/1234567890",
+            "https://www.weather.com/weather/today/l/INXX0096",
+            "https://www.swiggy.com/order/track/99",
+            "https://example.com/track-order/42",
+        ):
+            with self.subTest(ephemeral_url=url):
+                self.assertEqual(should_skip_collection_routing("Live Status Page", "Track live status here.", url), (True, "ephemeral_utility"))
+        self.assertEqual(
+            should_skip_collection_routing("Best Biryani in Indiranagar", "Restaurant guide and reviews.", "https://www.swiggy.com/restaurants/biryani"),
+            (False, None),
+        )
+        self.assertEqual(
+            should_skip_collection_routing("How Flight Radar Works", "Technical explainer on ADS-B receivers.", "https://example.com/blog/adsb-guide"),
+            (False, None),
+        )
+
+    def test_topic_normalization_banned_filter_and_candidate_cap(self):
+        self.assertEqual(canonicalize_topic_slug("Food & Recipes"), "food-and-recipes")
+        self.assertTrue(is_banned_topic("YouTube"))
+        self.assertTrue(is_banned_topic("example.com"))
+        self.assertTrue(is_banned_topic("One Two Three Four"))
+        self.assertFalse(is_banned_topic("Food & Recipes"))
+
+        candidates = [
+            CollectionCandidateInput(
+                canonical_slug=f"topic-{i}",
+                display_topic=(f"Topic {i} " + ("X" * 70))[:80],
+                status="forming" if i < 45 else "suppressed",
+                count=i,
+                sample_titles=[f"Long title {j} " + ("Y" * 100) for j in range(10)],
+            )
+            for i in range(50)
+        ]
+        capped = cap_forming_candidates(candidates)
+        self.assertEqual(len(capped), MAX_FORMING_CANDIDATES)
+        self.assertEqual(capped[0]["slug"], "topic-44")
+        for item in capped:
+            self.assertLessEqual(len(str(item["topic"])), 60)
+            self.assertLessEqual(len(item["titles"]), MAX_SAMPLE_TITLES)
+            for title in item["titles"]:
+                self.assertLessEqual(len(title), MAX_SAMPLE_TITLE_CHARS)
+
+
+class ControlledRouterTests(unittest.TestCase):
+    def setUp(self):
+        self.router = GeminiControlledCollectionRouter(EnrichmentConfig(api_key="fake-test-key"))
+        self.choices = [ExistingCollection(UUID(COLLECTION), "Travel")]
+
+    def make_request(self, **kwargs) -> ClassifyCollectionRequest:
+        defaults = {
+            "url": "https://example.com/pasta",
+            "title": "Hand-rolled Orecchiette Recipe",
+            "summary": "Traditional semolina pasta made without eggs.",
+            "description": "Step-by-step recipe with water and semolina flour.",
+            "tags": ["pasta", "recipe", "italian"],
+            "category": "food",
+        }
+        defaults.update(kwargs)
+        return ClassifyCollectionRequest(**defaults)
+
+    def test_pre_gate_skips_llm_call(self):
+        req = self.make_request(title="", summary="", description="", url="https://vikaspedia.in/e-governance")
+        with patch.object(self.router, "_generate") as generate:
+            res = self.router.classify(req, self.choices)
+        self.assertEqual((res.status, res.action, res.reason), ("unavailable", "none", "insufficient_content"))
+        generate.assert_not_called()
+
+    def test_assign_confidence_and_invalid_id_checks(self):
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("assign", COLLECTION, confidence=0.85))):
+            res = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((res.status, res.action, str(res.collection_id)), ("selected", "assign", COLLECTION))
+        self.assertEqual((res.input_tokens, res.output_tokens), (420, 36))
+
+        for bad_conf in (0.50, "NaN", "invalid"):
+            with self.subTest(bad_conf=bad_conf), patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("assign", COLLECTION, confidence=bad_conf))):
+                res = self.router.classify(self.make_request(), self.choices)
+                self.assertEqual((res.status, res.action, res.reason), ("no_match", "none", "low_confidence"))
+                self.assertIsNone(res.collection_id)
+
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("assign", SECOND_COLLECTION, confidence=0.95))):
+            res = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((res.status, res.action, res.reason), ("unavailable", "none", "invalid_model_response"))
+
+    def test_propose_new_cold_start_banned_and_suppressed(self):
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Food & Recipes", confidence=0.9))):
+            cold = self.router.classify(self.make_request(), [])
+            warm = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((cold.status, cold.action, cold.canonical_slug), ("no_collections", "propose_new", "food-and-recipes"))
+        self.assertEqual((warm.status, warm.action, warm.canonical_slug), ("no_match", "propose_new", "food-and-recipes"))
+
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="YouTube"))):
+            banned = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((banned.action, banned.reason), ("none", "topic_filtered"))
+
+        suppressed_req = self.make_request(
+            existing_candidates=[CollectionCandidateInput(canonical_slug="food-and-recipes", display_topic="Food & Recipes", status="suppressed")]
+        )
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Food & Recipes"))):
+            suppressed = self.router.classify(suppressed_req, self.choices)
+        self.assertEqual((suppressed.action, suppressed.suppressed, suppressed.reason), ("none", True, "topic_suppressed"))
+
+    def test_provider_failure_and_malformed_json_are_safe(self):
+        with patch.object(self.router, "_generate", side_effect=ProviderError("secret upstream error")):
+            res = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((res.status, res.reason), ("unavailable", "model_unavailable"))
+        self.assertNotIn("secret upstream error", res.model_dump_json())
+
+        bad_json = {"candidates": [{"content": {"parts": [{"text": "not-json"}]}}]}
+        with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", bad_json)):
+            res = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((res.status, res.reason), ("unavailable", "invalid_model_response"))
+
+
+class ClassifyEndpointAndIsolationTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = Mock()
+        self.policy.identify.return_value = CALLER
+        self.policy.supabase.supabase_urls = (PROJECT,)
+        self.policy._bearer.return_value = "private-user-jwt"
+        self.service = SimpleNamespace(
+            analyze=Mock(side_effect=AssertionError("classify-collection must never call analyze")),
+            enrichment_config=EnrichmentConfig(api_key="fake-test-key"),
+        )
+        self.client = TestClient(main.app)
+
+    def test_enrichment_cache_schema_has_no_user_collection_fields(self):
+        fields = set(Enrichment.model_fields)
+        self.assertFalse(fields & {"collection_routing", "collection_id", "collection_name", "collection_suggestion"})
+
+    def test_three_layer_feature_gate(self):
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "controlled"}, clear=False):
+            self.assertFalse(main.is_controlled_routing_enabled(CALLER, 1))
+            self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
+            self.assertFalse(main.is_controlled_routing_enabled(Caller(user_id=None, kind="shared"), 2))
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
+            self.assertTrue(main.is_controlled_routing_enabled(CALLER, 2))
+            self.assertFalse(main.is_controlled_routing_enabled(Caller(user_id=OTHER_OWNER, kind="supabase", issuer=f"{PROJECT}/auth/v1"), 2))
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "bogus", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False):
+            self.assertFalse(main.is_controlled_routing_enabled(CALLER, 2))
+
+    def test_classify_endpoint_auth_gate_and_isolation(self):
+        self.assertEqual(AnalyzeRequest(url="https://example.com").routing_version, 1)
+
+        self.policy.identify.return_value = Caller(user_id=None, kind="shared")
+        with patch.object(main, "policy", self.policy), patch.object(main, "service", self.service):
+            res = self.client.post("/v1/classify-collection", json={"url": "https://example.com/pasta"})
+        self.assertEqual(res.status_code, 403)
+        self.policy.charge.assert_not_called()
+
+        self.policy.identify.return_value = CALLER
+        choices = [ExistingCollection(UUID(COLLECTION), "Travel")]
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": ""}, clear=False), \
+             patch.object(main, "policy", self.policy), \
+             patch.object(main, "service", self.service), \
+             patch.object(main, "SupabaseCollectionCatalog") as catalog, \
+             patch.object(GeminiCollectionSelector, "_generate", return_value=("test", model_response("NONE"))) as legacy_gen, \
+             patch.object(GeminiControlledCollectionRouter, "_generate") as v2_gen:
+            catalog.from_env.return_value.fetch.return_value = choices
+            res = self.client.post(
+                "/v1/classify-collection",
+                json={"url": "https://example.com/pasta", "title": "Pasta Recipe", "summary": "Semolina pasta guide.", "routing_version": 2},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual((res.json()["status"], res.json()["action"]), ("no_match", "none"))
+        legacy_gen.assert_called_once()
+        v2_gen.assert_not_called()
+
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False), \
+             patch.object(main, "policy", self.policy), \
+             patch.object(main, "service", self.service), \
+             patch.object(main, "SupabaseCollectionCatalog") as catalog, \
+             patch.object(GeminiControlledCollectionRouter, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Food & Recipes"))):
+            catalog.from_env.return_value.fetch.return_value = choices
+            res = self.client.post(
+                "/v1/classify-collection",
+                json={"url": "https://example.com/pasta", "title": "Pasta Recipe", "summary": "Semolina pasta guide.", "routing_version": 2},
+            )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual((body["status"], body["action"], body["canonical_slug"]), ("no_match", "propose_new", "food-and-recipes"))
+        self.service.analyze.assert_not_called()
+
+    def test_lookup_failure_and_cross_user_isolation(self):
+        with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "controlled"}, clear=False), \
+             patch.object(main, "policy", self.policy), \
+             patch.object(main, "service", self.service), \
+             patch.object(main, "SupabaseCollectionCatalog") as catalog:
+            catalog.from_env.side_effect = CollectionLookupError("private failure")
+            res = self.client.post(
+                "/v1/classify-collection",
+                json={"url": "https://example.com/pasta", "title": "Pasta", "routing_version": 2},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["reason"], "lookup_unavailable")
+        self.assertNotIn("private failure", res.text)
+
+        router = GeminiControlledCollectionRouter(EnrichmentConfig(api_key="fake-test-key"))
+        user_a_col = [ExistingCollection(UUID(COLLECTION), "SecretUserAFood")]
+        user_b_col = [ExistingCollection(UUID(SECOND_COLLECTION), "UserBCooking")]
+        req = ClassifyCollectionRequest(url="https://example.com/pasta", title="Pasta", summary="Semolina pasta.")
+        with patch.object(router, "_generate", side_effect=[
+            ("gemini-3.5-flash-lite", routing_model_response("assign", COLLECTION, confidence=0.92)),
+            ("gemini-3.5-flash-lite", routing_model_response("assign", SECOND_COLLECTION, confidence=0.92)),
+        ]) as gen:
+            res_a = router.classify(req, user_a_col)
+            res_b = router.classify(req, user_b_col)
+        self.assertEqual(str(res_a.collection_id), COLLECTION)
+        self.assertEqual(str(res_b.collection_id), SECOND_COLLECTION)
+        prompt_b = json.dumps(gen.call_args_list[1].args[1])
+        self.assertNotIn("SecretUserAFood", prompt_b)
+        self.assertNotIn(COLLECTION, prompt_b)
 
 
 if __name__ == "__main__":
