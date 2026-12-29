@@ -30,10 +30,12 @@ from linq_server.collections import (
     GeminiCollectionSelector,
     GeminiControlledCollectionRouter,
     MAX_FORMING_CANDIDATES,
+    MAX_SUPPRESSED_TOPICS,
     MAX_SAMPLE_TITLES,
     MAX_SAMPLE_TITLE_CHARS,
     SupabaseCollectionCatalog,
     canonicalize_topic_slug,
+    canonicalize_umbrella,
     cap_forming_candidates,
     is_banned_topic,
     should_skip_collection_routing,
@@ -467,8 +469,8 @@ class ControlledRouterTests(unittest.TestCase):
         with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Food & Recipes", confidence=0.9))):
             cold = self.router.classify(self.make_request(), [])
             warm = self.router.classify(self.make_request(), self.choices)
-        self.assertEqual((cold.status, cold.action, cold.canonical_slug), ("no_collections", "propose_new", "food-and-recipes"))
-        self.assertEqual((warm.status, warm.action, warm.canonical_slug), ("no_match", "propose_new", "food-and-recipes"))
+        self.assertEqual((cold.status, cold.action, cold.canonical_slug, cold.proposed_topic), ("no_collections", "propose_new", "food", "Food"))
+        self.assertEqual((warm.status, warm.action, warm.canonical_slug, warm.proposed_topic), ("no_match", "propose_new", "food", "Food"))
 
         with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="YouTube"))):
             banned = self.router.classify(self.make_request(), self.choices)
@@ -491,6 +493,51 @@ class ControlledRouterTests(unittest.TestCase):
         with patch.object(self.router, "_generate", return_value=("gemini-3.5-flash-lite", bad_json)):
             res = self.router.classify(self.make_request(), self.choices)
         self.assertEqual((res.status, res.reason), ("unavailable", "invalid_model_response"))
+
+    def test_umbrella_normalization_pending_recovery_and_commute_skip(self):
+        for raw, expected in (
+            ("Recipes", ("food", "Food")),
+            ("Masala", ("food", "Food")),
+            ("Khana", ("food", "Food")),
+            ("Sourdough", ("food", "Food")),
+            ("Food & Recipes", ("food", "Food")),
+            ("Workouts", ("fitness", "Fitness")),
+            ("Coding", ("tech", "Tech")),
+            ("Architecture", ("architecture", "Architecture")),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(canonicalize_umbrella(raw), expected)
+
+        with patch.object(
+            self.router,
+            "_generate",
+            return_value=("gemini-3.5-flash-lite", routing_model_response("assign", "NONE", proposed_topic="Recipes", confidence=0.98)),
+        ):
+            recovered = self.router.classify(self.make_request(), self.choices)
+        self.assertEqual((recovered.action, recovered.canonical_slug, recovered.proposed_topic), ("propose_new", "food", "Food"))
+
+        suppressed_items = [
+            CollectionCandidateInput(canonical_slug=f"topic-{i}", display_topic=f"Topic {i}", status="suppressed")
+            for i in range(MAX_SUPPRESSED_TOPICS + 4)
+        ] + [CollectionCandidateInput(canonical_slug="food", display_topic="Food", status="suppressed")]
+        captured_payloads = []
+
+        def fake_generate(models, payload):
+            captured_payloads.append(json.loads(payload["contents"][0]["parts"][0]["text"]))
+            return ("gemini-3.5-flash-lite", routing_model_response("propose_new", proposed_topic="Masala", confidence=0.95))
+
+        with patch.object(self.router, "_generate", side_effect=fake_generate):
+            blocked = self.router.classify(self.make_request(existing_candidates=suppressed_items), self.choices)
+        self.assertEqual((blocked.action, blocked.suppressed, blocked.reason), ("none", True, "topic_suppressed"))
+        self.assertIn("pending_topics", captured_payloads[0])
+        self.assertNotIn("forming_candidates", captured_payloads[0])
+        self.assertEqual(len(captured_payloads[0]["suppressed_topics"]), MAX_SUPPRESSED_TOPICS)
+
+        self.assertTrue(should_skip_collection_routing("Metro Route", "Noida to Rajiv Chowk", "https://yometro.com/from-noida-metro-station-delhi")[0])
+        self.assertTrue(should_skip_collection_routing("Rapido: Bike-Taxi, Auto & Cabs App", "App Store", "https://apps.apple.com/in/app/id1198464606")[0])
+        self.assertTrue(should_skip_collection_routing("IRCTC Next Generation eTicketing System: Login, Booking & Error", "Guide", "https://www.makemytrip.com/railways/irctc-info/irctc-next-generation-eticketing-system.html")[0])
+        self.assertFalse(should_skip_collection_routing("Kyoto Travel Guide", "Temples, shrines, food, and neighborhoods to visit in Kyoto, Japan.", "https://en.wikipedia.org/wiki/Kyoto")[0])
+        self.assertFalse(should_skip_collection_routing("Mirzapur The Movie Ticket Prices", "Box office ticket pricing updates across major cities.", "https://www.newsx.com/entertainment/mirzapur-movie")[0])
 
 
 class ClassifyEndpointAndIsolationTests(unittest.TestCase):
@@ -561,7 +608,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
             )
         self.assertEqual(res.status_code, 200)
         body = res.json()
-        self.assertEqual((body["status"], body["action"], body["canonical_slug"]), ("no_match", "propose_new", "food-and-recipes"))
+        self.assertEqual((body["status"], body["action"], body["canonical_slug"], body["proposed_topic"]), ("no_match", "propose_new", "food", "Food"))
         self.service.analyze.assert_not_called()
 
     def test_lookup_failure_and_cross_user_isolation(self):
