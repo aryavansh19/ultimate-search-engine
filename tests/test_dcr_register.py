@@ -7,7 +7,7 @@ from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
 
 from linq_server.connector.app import build
-from linq_server.connector.provider import GLAMA_APP_ID, GLAMA_ID
+from linq_server.connector.provider import CLAUDE_ID, CLIENTS, GLAMA_APP_ID, GLAMA_ID
 
 CONF = {
     "reader": "postgresql://test@127.0.0.1:5432/postgres",
@@ -68,6 +68,9 @@ class AllowlistedDCRTests(unittest.TestCase):
         self.assertEqual(data["redirect_uris"], ["https://claude.ai/api/mcp/auth_callback"])
         self.assertEqual(data["token_endpoint_auth_method"], "none")
         self.assertEqual(data["scope"], "library.read")
+
+    def test_claude_cimd_client_id_is_pinned(self):
+        self.assertEqual(CLIENTS[CLAUDE_ID], ("Claude", "https://claude.ai/api/mcp/auth_callback"))
 
     def test_register_chatgpt_and_glama_return_pinned_clients(self):
         cases = [
