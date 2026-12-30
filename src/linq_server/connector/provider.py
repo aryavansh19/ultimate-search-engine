@@ -31,6 +31,7 @@ CODEX_ID = "https://chatgpt.com/oauth/codex/client.json"
 CODEX_REDIRECTS = ("http://127.0.0.1/callback", "http://localhost/callback")
 GLAMA_ID = "https://glama.ai/mcp/inspector/oauth/client-metadata.json"
 GLAMA_APP_ID = "https://glama.ai/api/app/mcp/oauth/client-metadata.json"
+CLAUDE_ID = "https://claude.ai/oauth/mcp-oauth-client-metadata"
 CLIENTS = {
     CODEX_ID: ("Codex", CODEX_REDIRECTS[0]),
     GLAMA_ID: (
@@ -45,6 +46,7 @@ CLIENTS = {
         "ChatGPT",
         "https://chatgpt.com/connector_platform_oauth_redirect",
     ),
+    CLAUDE_ID: ("Claude", "https://claude.ai/api/mcp/auth_callback"),
     "linq-claude": ("Claude", "https://claude.ai/api/mcp/auth_callback"),
 }
 
