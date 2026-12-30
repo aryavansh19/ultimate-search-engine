@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 import asyncpg
 import httpx
 from cryptography.fernet import Fernet
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from mcp.server.auth.routes import build_metadata, create_auth_routes
 from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
@@ -152,11 +152,68 @@ def build(conf, origin, auth_transport=None):
         mode="json", exclude_none=True
     )
     oauth_meta.update(
+        registration_endpoint=settings.issuer + "register",
         authorization_response_iss_parameter_supported=True,
         client_id_metadata_document_supported=True,
         token_endpoint_auth_methods_supported=["none"],
         revocation_endpoint_auth_methods_supported=["none"],
     )
+
+    pinned_by_callback = {
+        callback: (client_id, name)
+        for client_id, (name, callback) in CLIENTS.items()
+        if client_id != CODEX_ID
+    }
+
+    @app.post("/register")
+    async def register_client(request: Request):
+        # Allow-listed RFC 7591 registration: returns the pinned client_id for
+        # verified callback URLs only, keeping client_id_metadata_document intact.
+        content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            return Response(status_code=415)
+        raw = await request.body()
+        if len(raw) > 8192:
+            return Response(status_code=413)
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+        redirects = body.get("redirect_uris")
+        if (
+            not isinstance(redirects, list)
+            or not redirects
+            or not all(isinstance(u, str) for u in redirects)
+        ):
+            return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
+        unique_redirects = set(redirects)
+        if len(unique_redirects) != 1:
+            return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
+        callback = next(iter(unique_redirects))
+        pinned = pinned_by_callback.get(callback)
+        if pinned is None:
+            return JSONResponse({"error": "invalid_redirect_uri"}, status_code=400)
+        auth_method = body.get("token_endpoint_auth_method", "none")
+        if auth_method != "none":
+            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+        requested_scope = body.get("scope", PERMISSION)
+        if requested_scope not in ("", PERMISSION):
+            return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
+        client_id, client_name = pinned
+        return JSONResponse(
+            {
+                "client_id": client_id,
+                "client_name": client_name,
+                "redirect_uris": [callback],
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+                "scope": PERMISSION,
+            },
+            status_code=201,
+        )
 
     @app.get("/.well-known/oauth-authorization-server")
     async def discovery():
