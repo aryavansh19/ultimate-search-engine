@@ -290,7 +290,7 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(cfg.text_model, "gemini-3.5-flash-lite")
         self.assertEqual(cfg.text_fallback_model, "gemini-3.1-flash-lite")
         self.assertEqual(cfg.text_tertiary_model, "gemini-3.8-flash")
-        self.assertEqual(cfg.text_quaternary_model, "gemini-2.5-flash")
+        self.assertEqual(cfg.text_quaternary_model, "gemini-3.5-flash")
 
         def fake_post(path, payload, attempts=3, **kwargs):
             if "flash-lite" in path:

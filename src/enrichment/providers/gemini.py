@@ -124,7 +124,7 @@ class GeminiProvider(EnrichmentProvider):
                 self.config.text_model,
                 self.config.text_fallback_model,
                 getattr(self.config, "text_tertiary_model", "gemini-3.8-flash"),
-                getattr(self.config, "text_quaternary_model", "gemini-2.5-flash"),
+                getattr(self.config, "text_quaternary_model", "gemini-3.5-flash"),
             ]
             note = "text only"
             prompt = build_text_prompt(
@@ -517,7 +517,7 @@ class GeminiProvider(EnrichmentProvider):
 
         # ffmpeg already enforced the duration cap, so a clip window would be redundant.
         # Only ask the model to clip when compression did not happen.
-        if not trimmed_by_ffmpeg:
+        if not trimmed_by_ffmpeg and mime.lower().startswith("video/"):
             clip = self._clip_window(envelope)
             if clip:
                 part["videoMetadata"] = clip

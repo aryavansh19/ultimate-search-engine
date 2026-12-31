@@ -32,7 +32,7 @@ load_dotenv(override=True)
 DEFAULT_TEXT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_TEXT_FALLBACK = "gemini-3.1-flash-lite"
 DEFAULT_TEXT_TERTIARY = "gemini-3.8-flash"
-DEFAULT_TEXT_QUATERNARY = "gemini-2.5-flash"
+DEFAULT_TEXT_QUATERNARY = "gemini-3.5-flash"
 # Measured on a real 60-second clipped YouTube request:
 #
 #   gemini-3.7-flash        timed out / 503 on every attempt
