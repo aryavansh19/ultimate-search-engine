@@ -442,7 +442,7 @@ def suite():
         metadata = c.get("/.well-known/oauth-authorization-server").json()
         assert metadata["client_id_metadata_document_supported"]
         assert metadata["authorization_response_iss_parameter_supported"]
-        assert "registration_endpoint" not in metadata
+        assert metadata["registration_endpoint"] == ORIGIN + "/register"
         signin(
             c, CODEX_ID, first, cancel=True, callback="http://localhost:53120/callback"
         )
