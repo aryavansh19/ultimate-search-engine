@@ -39,7 +39,17 @@ create function auth.uid() returns uuid language sql stable as $$
     select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
 $$;
 
--- Default true in disposable connector tests; individual tests override or mock Free accounts.
+-- Default non-enforced in disposable connector tests; migrations create user_can_use_mcp on top.
+create function public.is_subscription_enforced_for_user(p_user_id uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+    select false;
+$$;
+
+create function public.user_has_premium_entitlement(p_user_id uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+    select false;
+$$;
+
 create function public.user_can_use_mcp(p_user_id uuid) returns boolean
 language sql stable security definer set search_path = '' as $$
     select p_user_id is not null;
