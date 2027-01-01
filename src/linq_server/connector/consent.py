@@ -376,6 +376,12 @@ async def connect(request):
                 "Disconnected",
                 "<p>All connections for this assistant have been revoked. You may close this tab.</p>",
             )
+        if not await conn.fetchval("select linq_mcp.can_use_mcp($1)", subject):
+            return page(
+                "LinQ Premium required",
+                "<p>Connecting AI assistants with MCP requires LinQ Premium. Upgrade in the LinQ app, then start the connection again.</p>",
+                403,
+            )
         if not await conn.fetchval("select linq_mcp.bind_personal($1)", subject):
             return page(
                 "No eligible private space",

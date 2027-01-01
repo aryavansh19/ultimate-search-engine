@@ -38,3 +38,9 @@ create table public.search_enrichments(
 create function auth.uid() returns uuid language sql stable as $$
     select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid
 $$;
+
+-- Default true in disposable connector tests; individual tests override or mock Free accounts.
+create function public.user_can_use_mcp(p_user_id uuid) returns boolean
+language sql stable security definer set search_path = '' as $$
+    select p_user_id is not null;
+$$;

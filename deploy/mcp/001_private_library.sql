@@ -86,4 +86,14 @@ where b.created_by = a.user_id and b.is_trashed is false
 
 grant select on linq_mcp.active_library, linq_mcp.bookmarks,
     linq_mcp.collections, linq_mcp.memberships to linq_mcp_login;
+
+create or replace function linq_mcp.library_status() returns text
+language sql stable security definer set search_path = '' as $$
+    select case
+        when exists (select 1 from linq_mcp.active_library) then 'ok'
+        else 'access_denied'
+    end;
+$$;
+revoke all on function linq_mcp.library_status() from public;
+grant execute on function linq_mcp.library_status() to linq_mcp_login;
 commit;

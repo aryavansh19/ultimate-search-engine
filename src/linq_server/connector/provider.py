@@ -169,7 +169,14 @@ class Provider:
                 digest(authorization_code.code),
                 client.client_id,
             )
-            if not code or not await db.fetchval(
+            if not code:
+                raise TokenError(error="invalid_grant")
+            if not await db.fetchval("select linq_mcp.can_use_mcp($1)", code["user_id"]):
+                raise TokenError(
+                    error="invalid_grant",
+                    error_description="LinQ Premium required",
+                )
+            if not await db.fetchval(
                 "select linq_mcp.bind_personal($1)", code["user_id"]
             ):
                 raise TokenError(error="invalid_grant")

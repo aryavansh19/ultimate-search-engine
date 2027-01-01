@@ -6,7 +6,7 @@ from collections import Counter, defaultdict
 
 event = re.compile(
     r"\bMCP tool=(search_bookmarks|get_bookmark|list_bookmarks|list_collections|get_collection) "
-    r"status=(ok|access_denied|not_found|invalid_cursor|unavailable) duration_ms=([0-9]{1,8})\s*$"
+    r"status=(ok|access_denied|premium_required|not_found|invalid_cursor|unavailable) duration_ms=([0-9]{1,8})\s*$"
 )
 latency = defaultdict(list)
 statuses = Counter()
