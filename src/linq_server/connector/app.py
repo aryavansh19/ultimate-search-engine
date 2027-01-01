@@ -353,7 +353,9 @@ def build(conf, origin, auth_transport=None):
             log.warning("Connector unavailable category=%s", type(exc).__name__)
             response = JSONResponse({"error": "temporarily_unavailable"}, 503)
         response.headers["cache-control"] = "private, no-store"
-        connect_page = request.url.path in {"/connect", "/connect/callback"} and response.status_code == 200
+        connect_page = request.url.path in {"/connect", "/connect/callback"} and (
+            response.headers.get("content-type", "").lower().startswith("text/html")
+        )
         # Browsers submit forms with Origin: null under no-referrer.
         response.headers["referrer-policy"] = (
             "same-origin"

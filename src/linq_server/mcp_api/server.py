@@ -89,7 +89,13 @@ def server(settings, pool):
                 pool.acquire(timeout=wait) as conn,
                 conn.transaction(readonly=True, isolation="repeatable_read"),
             ):
-                if not await bind(conn, principal):
+                access = await bind(conn, principal)
+                if access == "premium_required":
+                    status = "premium_required"
+                    return error(
+                        "LinQ Premium required. Upgrade in the LinQ app to search or read your bookmarks via MCP."
+                    )
+                if access != "ok":
                     status = "access_denied"
                     return error(status, settings.challenge)
                 result = await read(conn, settings.cipher, principal, params.name, arguments)

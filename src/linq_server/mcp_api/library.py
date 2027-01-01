@@ -84,7 +84,7 @@ def public_link(raw):
         return None, None
 
 
-async def bind(conn: asyncpg.Connection, principal: Principal) -> bool:
+async def bind(conn: asyncpg.Connection, principal: Principal) -> str:
     # The outer read-only transaction and local settings must end before reuse.
     await conn.execute(
         """select set_config('linq.subject', $1, true), set_config('linq.client_id', $2, true),
@@ -94,7 +94,7 @@ async def bind(conn: asyncpg.Connection, principal: Principal) -> bool:
         principal.client,
         str(principal.grant),
     )
-    return await conn.fetchval("select exists(select from linq_mcp.active_library)")
+    return await conn.fetchval("select linq_mcp.library_status()") or "access_denied"
 
 
 LIST_COLLECTIONS = """
