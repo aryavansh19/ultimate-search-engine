@@ -123,14 +123,26 @@ def verify_supabase_jwt(token: str, secret: str, *, leeway: int = 30) -> str | N
 
     now = time.time()
     exp = payload.get("exp")
-    if isinstance(exp, (int, float)) and now > exp + leeway:
+    if not isinstance(exp, (int, float)) or isinstance(exp, bool) or now > exp + leeway:
         return None
     nbf = payload.get("nbf")
-    if isinstance(nbf, (int, float)) and now + leeway < nbf:
+    if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and now + leeway < nbf:
+        return None
+
+    if payload.get("role") != "authenticated":
+        return None
+    aud = payload.get("aud")
+    if aud != "authenticated" and not (isinstance(aud, list) and "authenticated" in aud):
         return None
 
     subject = payload.get("sub")
-    return str(subject) if subject else None
+    if not isinstance(subject, str) or not subject:
+        return None
+    try:
+        UUID(subject)
+    except ValueError:
+        return None
+    return subject
 
 
 class SupabaseTokenVerifier:
@@ -418,6 +430,11 @@ class AccessPolicy:
         window = 3600.0
         key = caller.rate_key if bucket == "analyze" else f"{bucket}:{caller.rate_key}"
         with self._lock:
+            if len(self._hits) > 2048:
+                cutoff = now - window
+                stale_keys = [k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    del self._hits[k]
             hits = self._hits[key]
             while hits and now - hits[0] > window:
                 hits.popleft()

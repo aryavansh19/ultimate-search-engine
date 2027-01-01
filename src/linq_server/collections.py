@@ -7,6 +7,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass, replace
 from typing import Iterable, Sequence
 from urllib.parse import urlparse
@@ -66,6 +67,7 @@ _EPHEMERAL_PATH_TOKENS = (
     "/signin",
     "/login",
     "/verify",
+    "/unsubscribe",
 )
 _BANNED_TOPICS = frozenset({
     "youtube", "instagram", "tiktok", "reddit", "twitter", "x", "linkedin",
@@ -88,6 +90,44 @@ _UTILITY_PATH_TOKENS = (
     "metro-station",
     "metro-route",
 )
+_SHELL_EXACT_TITLES = frozenset({
+    "just a moment",
+    "just a moment...",
+    "checking your browser",
+    "checking your browser...",
+    "security verification",
+    "welcome to reddit",
+    "reddit - dive into anything",
+    "reddit",
+    "youtube",
+    "- youtube",
+    "access denied",
+    "attention required",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "are you a robot?",
+    "security check",
+    "log in",
+    "sign in",
+    "na | substack",
+})
+_BOT_CHALLENGE_SUBSTRINGS = (
+    "are you a robot",
+    "prove your humanity",
+    "checking your browser",
+    "verify you are human",
+    "not a robot",
+    "enable javascript and cookies",
+)
+_BOT_GATE_DESC_SUBSTRINGS = (
+    "javascript is disabled in order to continue",
+    "anti-bot verification page",
+    "enable javascript and cookies",
+    "verify you are human",
+    "prove your humanity",
+    "checking your browser before accessing",
+)
+_BARE_DOMAIN_TITLE_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$", re.IGNORECASE)
 _UTILITY_APP_TERMS = (
     "bike-taxi",
     "auto & cabs",
@@ -209,7 +249,8 @@ ROUTING_SYSTEM_INSTRUCTION = (
     "NEVER emit Hinglish names, dish/ingredient names, sub-styles, platform names (YouTube, Reddit, Wikipedia, GitHub), or compound mashups like 'Art & History' when a clearer single umbrella fits. "
     "3) SUPPRESSED TOPICS: Never recreate or propose any topic listed in suppressed_topics OR its close synonyms/subtopics "
     "(e.g., if 'Food' is suppressed, recipes, cooking, masala, biryani, and restaurant links MUST return action='none'). "
-    "4) NOISE / EPHEMERAL: Choose action='none' (collection_id='NONE', proposed_topic='') for vague, login-walled, empty, metro routes, ride-hailing app links, or fleeting utility links (flight status, order tracking, weather, booking/login info). "
+    "4) NOISE / EPHEMERAL: Choose action='none' (collection_id='NONE', proposed_topic='') for vague, login-walled, empty, metro routes, ride-hailing app links, /subscribe or /login sign-in gates, corporate/LinkedIn /company/ profiles that do not match an explicit Career/Business collection (never put Zomato/Swiggy company pages into Food/Recipes!), or fleeting utility links (flight status, order tracking, weather). "
+    "Never dump Sports or Career pages into a mixed 'Articles' collection. "
     "Keep reason under 12 words. Return only the JSON object."
 )
 
@@ -239,7 +280,22 @@ def should_skip_collection_routing(
     if any(token in path for token in _EPHEMERAL_PATH_TOKENS):
         return True, "ephemeral_utility"
     low_url = (url or "").lower()
-    low_title = (title or "").lower()
+    raw_title = " ".join((title or "").split())
+    low_title = raw_title.lower()
+    trimmed_desc = (description or "").strip()
+    low_desc = trimmed_desc.lower()
+    if low_title in _SHELL_EXACT_TITLES:
+        return True, "bot_or_shell_page"
+    if any(token in low_title for token in _BOT_CHALLENGE_SUBSTRINGS):
+        return True, "bot_or_shell_page"
+    if any(token in low_desc for token in _BOT_GATE_DESC_SUBSTRINGS):
+        return True, "bot_or_shell_page"
+    if len(trimmed_desc) < 80 and (
+        _BARE_DOMAIN_TITLE_RE.match(raw_title)
+        or (low_title == host and bool(host))
+        or low_title.startswith("na | ")
+    ):
+        return True, "insufficient_content"
     if any(host == h or host.endswith(f".{h}") for h in _LOCAL_TRANSIT_HOSTS):
         return True, "ephemeral_commute"
     if any(token in low_url for token in _UTILITY_PATH_TOKENS):
@@ -262,10 +318,16 @@ def canonicalize_umbrella(topic: str) -> tuple[str, str]:
 
 
 def canonicalize_topic_slug(topic: str) -> str:
-    """Normalize a display topic into a stable comparison slug."""
-    cleaned = (topic or "").strip().lower().replace("&", " and ")
-    cleaned = re.sub(r"[^a-z0-9]+", "-", cleaned).strip("-")
-    return cleaned
+    """Normalize a display topic into a stable Unicode-safe comparison slug (preserves Devanagari/CJK)."""
+    raw = (topic or "").strip().lower().replace("&", " and ")
+    chars: list[str] = []
+    for ch in raw:
+        cat = unicodedata.category(ch)
+        if cat[0] in ("L", "M", "N"):
+            chars.append(ch)
+        else:
+            chars.append("-")
+    return re.sub(r"-+", "-", "".join(chars)).strip("-")
 
 
 def is_banned_topic(topic: str) -> bool:
@@ -284,7 +346,7 @@ def is_banned_topic(topic: str) -> bool:
 def cap_forming_candidates(
     candidates: Sequence[CollectionCandidateInput],
 ) -> list[dict[str, object]]:
-    """Bound candidate context to O(1) prompt size: max 12 clusters, 2 x 60-char titles."""
+    """Bound candidate context to O(1) prompt size: max 20 clusters, 2 x 60-char titles."""
     forming = [
         c for c in candidates
         if c.status == "forming" and c.canonical_slug.strip() and c.display_topic.strip()
@@ -447,7 +509,6 @@ class GeminiCollectionSelector(GeminiProvider):
             "music": {"music", "song", "songs", "album", "artist", "singer", "audio", "spotify", "soundtrack"},
             "developer": {"developer", "programming", "coding", "software", "github", "python", "swift", "javascript", "code", "api"},
             "travel": {"travel", "trip", "tourism", "vacation", "destination", "hotel", "flight", "tourist"},
-            "articles": {"article", "articles", "news", "journalism", "essay", "blog", "post"},
         }
 
         best_choice = None
@@ -609,8 +670,10 @@ class GeminiControlledCollectionRouter(GeminiProvider):
             if display and display not in suppressed_topics and len(suppressed_topics) < MAX_SUPPRESSED_TOPICS:
                 suppressed_topics.append(display)
         forming_context = cap_forming_candidates(request.existing_candidates)
+        _, url_path = _normalize_host(request.url)
         prompt_body: dict[str, object] = {
             "title": (request.title or "")[:500],
+            "path": url_path[:80],
             "summary": (request.summary or "")[:1200],
             "description": (request.description or "")[:1200],
             "tags": [str(tag)[:60] for tag in request.tags[:15]],
@@ -627,7 +690,7 @@ class GeminiControlledCollectionRouter(GeminiProvider):
             "contents": [{"role": "user", "parts": [{"text": json.dumps(prompt_body, ensure_ascii=False)}]}],
             "generationConfig": {
                 "temperature": 0,
-                "maxOutputTokens": 320,
+                "maxOutputTokens": 512,
                 "responseMimeType": "application/json",
                 "responseSchema": {
                     "type": "OBJECT",
@@ -730,7 +793,7 @@ class GeminiControlledCollectionRouter(GeminiProvider):
                     )
                 raw_slug = canonicalize_topic_slug(proposed_text)
                 slug, topic = canonicalize_umbrella(proposed_text)
-                if is_banned_topic(proposed_text) or not slug:
+                if is_banned_topic(proposed_text) or is_banned_topic(topic) or not slug:
                     return ClassifyCollectionResponse(
                         status="no_collections" if not choices else "no_match",
                         action="none",

@@ -10,7 +10,14 @@ from __future__ import annotations
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+ALLOWED_BATCH_MODELS: frozenset[str] = frozenset({
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.5-flash",
+})
 
 
 class AnalyzeRequest(BaseModel):
@@ -284,3 +291,163 @@ class EmbedResponse(BaseModel):
     cached: int = Field(
         default=0, description="How many query vectors were served from cache."
     )
+
+
+class BatchExistingCollectionProfile(BaseModel):
+    """Compact owner-scoped collection profile sent to batch classification."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    bookmark_count: int = Field(default=0, ge=0)
+    is_generic_name: bool | None = None
+    top_categories: list[str] = Field(default_factory=list)
+    top_tags: list[str] = Field(default_factory=list)
+    sample_titles: list[str] = Field(default_factory=list)
+
+
+class BatchBookmarkInput(BaseModel):
+    """Already-enriched bookmark summary sent to batch classification (no re-scrape)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    bookmark_id: UUID
+    url: str = Field(min_length=4, max_length=2048)
+    title: str | None = None
+    category: str = "other"
+    content_type: str = "other"
+    tags: list[str] = Field(default_factory=list)
+    summary: str = ""
+    description: str = ""
+
+
+class BatchAssignment(BaseModel):
+    """Validated per-bookmark classification result returned for a single chunk."""
+
+    bookmark_id: UUID
+    action: Literal["assign_existing", "assign_proposed", "none", "skipped"]
+    collection_id: UUID | None = None
+    collection_name: str | None = None
+    proposed_topic: str | None = None
+    canonical_slug: str | None = None
+    confidence: float = 0.0
+    reason: str | None = None
+    suppressed: bool = False
+
+
+class BatchClassifyChunkRequest(BaseModel):
+    """Service-authenticated chunk request for async batch library organization."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    user_id: UUID
+    issuer: str = Field(min_length=4, max_length=256)
+    job_id: str = Field(min_length=1, max_length=128)
+    chunk_index: int = Field(default=0, ge=0)
+    existing_collections: list[BatchExistingCollectionProfile] = Field(
+        default_factory=list, max_length=200
+    )
+    running_proposals: list[CollectionCandidateInput] = Field(
+        default_factory=list, max_length=200
+    )
+    suppressed_topics: list[CollectionCandidateInput] = Field(
+        default_factory=list, max_length=50
+    )
+    bookmarks: list[BatchBookmarkInput] = Field(min_length=1, max_length=50)
+    model_override: str | None = None
+
+    @field_validator("model_override")
+    @classmethod
+    def _validate_model_override(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if cleaned not in ALLOWED_BATCH_MODELS:
+            raise ValueError(f"Unsupported model_override: {cleaned}")
+        return cleaned
+
+
+class BatchClassifyChunkResponse(BaseModel):
+    """Validated chunk assignments plus token/cost accounting for checkpointing."""
+
+    status: Literal["ok", "unavailable"]
+    job_id: str
+    chunk_index: int
+    assignments: list[BatchAssignment] = Field(default_factory=list)
+    skipped_count: int = 0
+    missing_count: int = 0
+    duplicate_count: int = 0
+    duplicate_input_count: int = 0
+    reason: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0
+
+
+class ProposedTopicSummary(BaseModel):
+    """Aggregate summary of one proposed umbrella topic across completed chunks."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    canonical_slug: str = Field(min_length=1, max_length=120)
+    display_topic: str = Field(min_length=1, max_length=80)
+    count: int = Field(default=0, ge=0)
+    sample_titles: list[str] = Field(default_factory=list)
+
+
+class ConsolidateTopicsRequest(BaseModel):
+    """Service-authenticated topic deduplication pass after all chunks finish."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    user_id: UUID
+    issuer: str = Field(min_length=4, max_length=256)
+    job_id: str = Field(min_length=1, max_length=128)
+    existing_collections: list[BatchExistingCollectionProfile] = Field(
+        default_factory=list, max_length=200
+    )
+    proposed_topics: list[ProposedTopicSummary] = Field(
+        default_factory=list, max_length=100
+    )
+    suppressed_topics: list[CollectionCandidateInput] = Field(
+        default_factory=list, max_length=50
+    )
+    model_override: str | None = None
+
+    @field_validator("model_override")
+    @classmethod
+    def _validate_model_override(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        cleaned = value.strip()
+        if cleaned not in ALLOWED_BATCH_MODELS:
+            raise ValueError(f"Unsupported model_override: {cleaned}")
+        return cleaned
+
+
+class ConsolidateDecision(BaseModel):
+    """Normalized mapping decision for one proposed topic slug."""
+
+    source_slug: str
+    action: Literal["map_existing", "merge_proposed", "keep", "drop"]
+    target_collection_id: UUID | None = None
+    target_slug: str | None = None
+    target_topic: str | None = None
+    reason: str | None = None
+
+
+class ConsolidateTopicsResponse(BaseModel):
+    status: Literal["ok", "unavailable"]
+    job_id: str
+    decisions: list[ConsolidateDecision] = Field(default_factory=list)
+    reason: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cost_usd: float = 0.0
+    duration_ms: int = 0

@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse
 from quota import get_all_telemetry
 
 from .auth import AccessPolicy, Caller
+from .batch_collections import GeminiBatchCollectionRouter
 from .collections import (
     CollectionLookupError,
     ExistingCollection,
@@ -49,10 +50,14 @@ from .diagnostics import (
 from .models import (
     AnalyzeRequest,
     AnalyzeResponse,
+    BatchClassifyChunkRequest,
+    BatchClassifyChunkResponse,
     ClassifyCollectionRequest,
     ClassifyCollectionResponse,
     ClassifyCollectionServiceRequest,
     CollectionSuggestion,
+    ConsolidateTopicsRequest,
+    ConsolidateTopicsResponse,
     EmbedRequest,
     EmbedResponse,
 )
@@ -383,6 +388,92 @@ async def classify_collection_service(
         target.user_id,
         result.status,
         result.action,
+    )
+    return result
+
+
+@app.post("/v1/classify-collection-batch", response_model=BatchClassifyChunkResponse)
+async def classify_collection_batch(
+    request: BatchClassifyChunkRequest, http: Request
+) -> BatchClassifyChunkResponse:
+    """Service-authenticated chunk classifier for async batch library organization."""
+    trace_id = getattr(http.state, "trace_id", "unknown")
+    caller = policy.identify(http)
+    if caller.kind != "shared":
+        raise HTTPException(
+            status_code=403,
+            detail="Batch classification requires the shared service token.",
+        )
+    normalized_issuer = request.issuer.strip().rstrip("/").lower()
+    if policy.supabase.supabase_urls:
+        allowed_issuers = {
+            item.lower()
+            for u in policy.supabase.supabase_urls
+            for item in (u.rstrip("/"), f"{u.rstrip('/')}/auth/v1")
+        }
+        if normalized_issuer not in allowed_issuers:
+            raise HTTPException(status_code=403, detail="Unrecognized issuer for batch request.")
+    target = Caller(
+        user_id=str(request.user_id),
+        kind="supabase",
+        issuer=normalized_issuer,
+    )
+    policy.charge(target, bucket="classify_batch", limit=max(20, policy.classify_per_hour // 2))
+    svc = _service()
+    result = await run_in_threadpool(
+        lambda: GeminiBatchCollectionRouter(svc.enrichment_config).classify_chunk(request)
+    )
+    log.info(
+        "[search-pipeline:%s] classify-collection-batch job=%s chunk=%s status=%s skipped=%s missing=%s cost=%.6f",
+        trace_id,
+        request.job_id,
+        request.chunk_index,
+        result.status,
+        result.skipped_count,
+        result.missing_count,
+        result.cost_usd,
+    )
+    return result
+
+
+@app.post("/v1/consolidate-collection-topics", response_model=ConsolidateTopicsResponse)
+async def consolidate_collection_topics(
+    request: ConsolidateTopicsRequest, http: Request
+) -> ConsolidateTopicsResponse:
+    """Service-authenticated topic deduplication pass after batch chunks complete."""
+    trace_id = getattr(http.state, "trace_id", "unknown")
+    caller = policy.identify(http)
+    if caller.kind != "shared":
+        raise HTTPException(
+            status_code=403,
+            detail="Topic consolidation requires the shared service token.",
+        )
+    normalized_issuer = request.issuer.strip().rstrip("/").lower()
+    if policy.supabase.supabase_urls:
+        allowed_issuers = {
+            item.lower()
+            for u in policy.supabase.supabase_urls
+            for item in (u.rstrip("/"), f"{u.rstrip('/')}/auth/v1")
+        }
+        if normalized_issuer not in allowed_issuers:
+            raise HTTPException(status_code=403, detail="Unrecognized issuer for consolidation request.")
+    target = Caller(
+        user_id=str(request.user_id),
+        kind="supabase",
+        issuer=normalized_issuer,
+    )
+    policy.charge(target, bucket="classify_batch", limit=max(20, policy.classify_per_hour // 2))
+    svc = _service()
+    result = await run_in_threadpool(
+        lambda: GeminiBatchCollectionRouter(svc.enrichment_config).consolidate_topics(request)
+    )
+    log.info(
+        "[search-pipeline:%s] consolidate-collection-topics job=%s status=%s decisions=%s cost=%.6f",
+        trace_id,
+        request.job_id,
+        result.status,
+        len(result.decisions),
+        result.cost_usd,
     )
     return result
 

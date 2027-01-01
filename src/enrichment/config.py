@@ -142,7 +142,7 @@ class EnrichmentConfig:
     compat_name: str = "ashna"
     compat_base_url: str | None = "https://api.ashna.ai/v1/api"
     compat_api_key: str | None = None
-    compat_model: str = "gemini-2.5-Flash"
+    compat_model: str = "gemini-2.5-flash"
     # Generous by necessity: at 400 the gateway returned HTTP 200 with empty content,
     # having spent the entire budget on reasoning tokens.
     compat_max_tokens: int = 4096

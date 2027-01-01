@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 PRICE_INCREASE_NOTE = (
-    "gemini-3.6-flash and gemini-3.7-flash input/output rates double on 2027-01-01"
+    "gemini-3.6-flash and gemini-3.7-flash moved to standard $1.50/$7.50 rates on 2027-01-01"
 )
 
 
@@ -37,10 +37,10 @@ class ModelPrice:
 
 # Standard (non-batch, non-priority) paid-tier rates.
 MODEL_PRICES: dict[str, ModelPrice] = {
-    # Gemini 3.x Flash family -- promotional pricing through 2026-12-31.
-    "gemini-3.7-flash": ModelPrice(0.75, 3.75, "doubles 2027-01-01"),
+    # Gemini 3.x Flash family -- standard rates effective 2027-01-01.
+    "gemini-3.7-flash": ModelPrice(1.50, 7.50, "standard rate effective 2027-01-01"),
     "gemini-3.8-flash": ModelPrice(0.50, 3.00),
-    "gemini-3.6-flash": ModelPrice(0.75, 3.75, "doubles 2027-01-01"),
+    "gemini-3.6-flash": ModelPrice(1.50, 7.50, "standard rate effective 2027-01-01"),
     "gemini-3.5-flash": ModelPrice(1.50, 9.00),
     "gemini-3.1-flash": ModelPrice(0.50, 3.00),
     "gemini-3.1-flash-lite": ModelPrice(0.25, 1.50),
