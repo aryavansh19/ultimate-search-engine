@@ -94,7 +94,7 @@ def expired():
     return page("Connection expired", "<p>Start again from your assistant.</p>", 400)
 
 
-def form(flow, csrf, message="", email="", *, password_mode=False):
+def form(flow, csrf, message="", email="", *, password_mode=False, premium_allowed=True):
     name = html.escape(CLIENTS[flow["client_id"]][0])
     address = html.escape(email, quote=True)
     email_field = f"""
@@ -146,6 +146,23 @@ def form(flow, csrf, message="", email="", *, password_mode=False):
           aria-describedby="code-help" maxlength="10" pattern="[0-9]{{6,10}}" required>
         <p id="code-help">Never share this code with {name} or anyone else.</p>
         <button name="action" value="verify">Verify email</button>"""
+    elif not premium_allowed:
+        title = "LinQ Premium required"
+        intro = (
+            f"Signed in as <strong>{address}</strong>" if email else "Signed in to LinQ"
+        )
+        body = f"""
+        <div class="permissions">
+          <h2>AI assistant access is included in LinQ Premium</h2>
+          <p>Upgrade in the LinQ app to let {name} search and read your private bookmarks.
+          No access has been granted.</p>
+        </div>
+        <button class="secondary" name="action" value="cancel" formnovalidate>Back to {name}</button>
+        <details class="manage"><summary>Manage existing connections</summary>
+          <p>Your other connections stay active. Disconnecting ends all {name} connections.
+          Previous conversations may retain results.</p>
+          <button name="action" value="disconnect">Disconnect all {name} connections</button>
+        </details>"""
     else:
         title = f"Allow {name} to read your bookmarks?"
         intro = (
@@ -219,7 +236,10 @@ async def connect(request):
     if not flow:
         return expired()
     if request.method == "GET":
-        return form(flow, csrf)
+        premium_ok = True
+        if flow["user_id"]:
+            premium_ok = bool(await db.fetchval("select linq_mcp.can_use_mcp($1)", flow["user_id"]))
+        return form(flow, csrf, premium_allowed=premium_ok)
     if request.headers.get("origin") != state.origin:
         return page("Invalid origin", status=403)
     fields = await request.form()
@@ -295,13 +315,22 @@ async def connect(request):
             )
             if not flow:
                 return expired()
-            sent = await state.auth.post(
-                "otp", json={"email": email, "create_user": False}
-            )
+            try:
+                sent = await state.auth.post(
+                    "otp", json={"email": email, "create_user": False}
+                )
+            except httpx.HTTPError:
+                await db.execute("update linq_mcp.pending set email_hash=null where handle=$1 and email_hash=$2 and user_id is null", key, fingerprint)
+                return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
             if sent.status_code == 429:
+                await db.execute("update linq_mcp.pending set email_hash=null where handle=$1 and email_hash=$2 and user_id is null", key, fingerprint)
                 return page("Too many requests", "<p>Try again later.</p>", 429)
             if sent.status_code not in (400, 422):
-                sent.raise_for_status()
+                try:
+                    sent.raise_for_status()
+                except httpx.HTTPError:
+                    await db.execute("update linq_mcp.pending set email_hash=null where handle=$1 and email_hash=$2 and user_id is null", key, fingerprint)
+                    return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
             return form(flow, csrf, email=email)
         code = str(fields.get("code", "")).strip()
         password = str(fields.get("password", "")) if action == "password" else ""
@@ -348,7 +377,10 @@ async def connect(request):
             fingerprint,
             key,
         )
-        return form(flow, csrf, email=email) if flow else expired()
+        if not flow:
+            return expired()
+        premium_ok = bool(await db.fetchval("select linq_mcp.can_use_mcp($1)", subject))
+        return form(flow, csrf, email=email, premium_allowed=premium_ok)
     if action not in ("allow_private", "disconnect") or not flow["user_id"]:
         return expired()
     async with db.acquire() as conn, conn.transaction():
@@ -377,11 +409,7 @@ async def connect(request):
                 "<p>All connections for this assistant have been revoked. You may close this tab.</p>",
             )
         if not await conn.fetchval("select linq_mcp.can_use_mcp($1)", subject):
-            return page(
-                "LinQ Premium required",
-                "<p>Connecting AI assistants with MCP requires LinQ Premium. Upgrade in the LinQ app, then start the connection again.</p>",
-                403,
-            )
+            return finish(flow, error="access_denied")
         if not await conn.fetchval("select linq_mcp.bind_personal($1)", subject):
             return page(
                 "No eligible private space",
@@ -421,11 +449,11 @@ async def connect_callback(request):
         await db.execute(
             "update linq_mcp.pending set oauth_verifier=null where handle=$1", key
         )
-        return form(flow, csrf, "Google sign-in was canceled or failed. Try again.")
+        return form(flow, csrf, "Sign-in was canceled or failed. Try again.")
     code = str(request.query_params.get("code", "")).strip()
     verifier = flow["oauth_verifier"]
     if not code or not verifier:
-        return form(flow, csrf, "Google sign-in could not be verified. Try again.")
+        return form(flow, csrf, "Sign-in could not be verified. Try again.")
     try:
         result = await state.auth.post(
             "token?grant_type=pkce",
@@ -437,16 +465,19 @@ async def connect_callback(request):
         await db.execute(
             "update linq_mcp.pending set oauth_verifier=null where handle=$1", key
         )
-        return form(flow, csrf, "Google sign-in failed. Check your LinQ account.")
-    result.raise_for_status()
-    session = result.json()
-    user = session["user"]
-    # End only the short-lived connector login. Never revoke another device's session.
-    logout = await state.auth.post(
-        "logout?scope=local",
-        headers={"Authorization": "Bearer " + session["access_token"]},
-    )
-    logout.raise_for_status()
+        return form(flow, csrf, "Sign-in failed. Check your LinQ account.")
+    try:
+        result.raise_for_status()
+        session = result.json()
+        user = session["user"]
+        # End only the short-lived connector login. Never revoke another device's session.
+        logout = await state.auth.post(
+            "logout?scope=local",
+            headers={"Authorization": "Bearer " + session["access_token"]},
+        )
+        logout.raise_for_status()
+    except (httpx.HTTPError, KeyError, ValueError):
+        return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
     email = (user.get("email") or "").strip().lower()
     if (
         not email

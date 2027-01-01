@@ -22,7 +22,8 @@ def _load_glama_route_and_order():
         if isinstance(n, ast.AsyncFunctionDef) and n.name == "glama_claim"
     )
     glama_fn.decorator_list = []
-    ns = {"os": os}
+    from starlette.responses import Response
+    ns = {"os": os, "Response": Response}
     exec(compile(ast.Module(body=[glama_fn], type_ignores=[]), "app.py", "exec"), ns)
     glama_pos = source.index('@app.get("/mcp/.well-known/glama.json")')
     mcp_pos = source.index('app.add_route("/mcp", Transport(), methods=["POST"])')
@@ -36,17 +37,11 @@ class GlamaWellKnownTests(unittest.IsolatedAsyncioTestCase):
     def test_route_registered_before_mcp_handler(self):
         self.assertLess(glama_pos, mcp_pos)
 
-    async def test_returns_schema_and_placeholder_without_env(self):
+    async def test_returns_404_without_env(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GLAMA_CLAIM_TOKEN", None)
-            payload = await glama_claim()
-        self.assertEqual(
-            payload,
-            {
-                "$schema": "https://glama.ai/mcp/schemas/connector.json",
-                "claim": "REPLACE_WITH_GLAMA_CLAIM_TOKEN",
-            },
-        )
+            resp = await glama_claim()
+        self.assertEqual(resp.status_code, 404)
 
     async def test_returns_env_claim_token_when_configured(self):
         with patch.dict(os.environ, {"GLAMA_CLAIM_TOKEN": "test-glama-claim-123"}):

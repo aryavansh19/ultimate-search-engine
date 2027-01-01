@@ -61,7 +61,7 @@ def public_link(raw):
         )
         query_pairs = parse_qsl(parsed.query, keep_blank_values=True)
         sensitive_param = re.compile(
-            r"(?i)(?:^|[_.-])(?:token|key|auth|sig|signature|credential|expires|code|password|secret)$"
+            r"(?i)(?:^|[_.-])(?:token|authToken|key|apikey|auth|sig|signature|credential|expires|code|password|secret|session|jwt)$"
         )
         if (
             len(parsed.path) > 512
@@ -297,7 +297,7 @@ async def read(conn, cipher, principal, name, args):
             break
         items.append(item)
 
-    more = len(rows) > len(items)
+    more = len(rows) > len(items) and bool(items)
     cursor = None
     if more:
         last = rows[len(items) - 1]

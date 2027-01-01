@@ -241,7 +241,7 @@ class ConnectGoogleOAuthTests(unittest.TestCase):
         )
         cancel = client.get("/connect/callback?error=access_denied", follow_redirects=False)
         self.assertEqual(cancel.status_code, 200)
-        self.assertIn("Google sign-in was canceled or failed", cancel.text)
+        self.assertIn("Sign-in was canceled or failed", cancel.text)
         self.assertIsNone(next(iter(self.pending.values()))["oauth_verifier"])
 
         # Re-start Google flow and test unconfirmed user rejection
