@@ -165,6 +165,19 @@ def health() -> dict[str, Any]:
     return payload
 
 
+def _validate_service_issuer(raw_issuer: str) -> str:
+    normalized = raw_issuer.strip().rstrip("/").lower()
+    if policy.supabase.supabase_urls:
+        allowed_issuers = {
+            item.lower()
+            for u in policy.supabase.supabase_urls
+            for item in (u.rstrip("/"), f"{u.rstrip('/')}/auth/v1")
+        }
+        if normalized not in allowed_issuers:
+            raise HTTPException(status_code=403, detail="Unrecognized issuer for service request.")
+    return normalized
+
+
 @app.post("/v1/analyze", response_model=AnalyzeResponse)
 async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
     """Extract a link, understand it with Gemini, and return vectors for it.
@@ -181,14 +194,26 @@ async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
             status_code=403,
             detail="Collection suggestions require a verified Supabase user and project.",
         )
-    policy.charge(caller, bucket="classify", limit=policy.classify_per_hour)
+    if caller.kind == "shared" and ((request.user_id is not None) != bool(request.issuer)):
+        raise HTTPException(
+            status_code=400,
+            detail="Both user_id and issuer are required for per-user service metering.",
+        )
+    rate_target = caller
+    if caller.kind == "shared" and request.user_id is not None and request.issuer:
+        rate_target = Caller(
+            user_id=str(request.user_id),
+            kind="supabase",
+            issuer=_validate_service_issuer(request.issuer),
+        )
+    policy.charge(rate_target, bucket="analyze", limit=policy.analyses_per_hour)
     svc = _service()
     log.info(
         "[search-pipeline:%s] authenticated caller=%s user_id=%s url=%s "
         "force_media=%s embed=%s",
         trace_id,
         caller.kind,
-        caller.user_id or "shared-token",
+        rate_target.user_id or "shared-token",
         request.url,
         request.force_media,
         request.embed,
@@ -364,7 +389,7 @@ async def classify_collection_service(
     target = Caller(
         user_id=str(request.user_id),
         kind="supabase",
-        issuer=request.issuer.rstrip("/"),
+        issuer=_validate_service_issuer(request.issuer),
     )
     policy.charge(target, bucket="classify", limit=policy.classify_per_hour)
     if not is_controlled_routing_enabled(target, request.routing_version):
@@ -404,19 +429,10 @@ async def classify_collection_batch(
             status_code=403,
             detail="Batch classification requires the shared service token.",
         )
-    normalized_issuer = request.issuer.strip().rstrip("/").lower()
-    if policy.supabase.supabase_urls:
-        allowed_issuers = {
-            item.lower()
-            for u in policy.supabase.supabase_urls
-            for item in (u.rstrip("/"), f"{u.rstrip('/')}/auth/v1")
-        }
-        if normalized_issuer not in allowed_issuers:
-            raise HTTPException(status_code=403, detail="Unrecognized issuer for batch request.")
     target = Caller(
         user_id=str(request.user_id),
         kind="supabase",
-        issuer=normalized_issuer,
+        issuer=_validate_service_issuer(request.issuer),
     )
     policy.charge(target, bucket="classify_batch", limit=max(20, policy.classify_per_hour // 2))
     svc = _service()
@@ -511,13 +527,9 @@ async def embed(request: EmbedRequest, http: Request) -> EmbedResponse:
     )
 
 
-# Render's normal build does not install the optional SDK. A missing pilot
-# dependency or invalid configuration must never prevent enrichment startup.
+# The hardened MCP connector lives on the codex/linq-mcp-production branch (mcp.trylinq.tech).
+# Keep this legacy in-process pilot disabled so stale mcp_api code can never be served accidentally.
 if os.getenv("LINQ_MCP_ENABLED") == "1":
-    try:
-        from .mcp_api.identity import Settings
-        from .mcp_api.server import install
-
-        install(app, Settings.from_env())
-    except Exception as exc:  # noqa: BLE001 - keep the optional pilot fail-closed
-        log.error("MCP disabled category=%s", type(exc).__name__)
+    log.error(
+        "Legacy LINQ_MCP_ENABLED pilot is disabled; serve MCP via codex/linq-mcp-production."
+    )

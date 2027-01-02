@@ -108,7 +108,7 @@ class EnrichmentConfig:
     # 2. For *tagging*, the opening couple of minutes plus the title almost always
     #    settles what something is. Paying to watch the remaining sixteen minutes buys
     #    very little recall.
-    max_analyze_seconds: float = 180.0
+    max_analyze_seconds: float = 90.0
     max_media_bytes: int = 100_000_000
     max_media_duration_s: float = 900.0
     upload_poll_timeout_s: float = 180.0
@@ -125,7 +125,7 @@ class EnrichmentConfig:
 
     # Budget guard: refuse a single call predicted to cost more than this. Stops one
     # pathological two-hour video from quietly costing more than everything else.
-    max_cost_per_item_usd: float = 0.25
+    max_cost_per_item_usd: float = 0.08
 
     # Text sent to the model. Long transcripts are trimmed rather than truncating
     # mid-word at an arbitrary byte count.

@@ -66,6 +66,14 @@ class AnalyzeRequest(BaseModel):
         ge=1,
         description="Collection routing contract version. Clients omitting this remain on legacy Build 1 behavior.",
     )
+    user_id: UUID | None = Field(
+        default=None,
+        description="Target user ID for per-user metering when called via shared service token.",
+    )
+    issuer: str | None = Field(
+        default=None,
+        description="Supabase project issuer for per-user metering when called via shared service token.",
+    )
 
     def has_substantial_content(self) -> bool:
         """Whether the client actually captured content, as opposed to just a label.
