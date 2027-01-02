@@ -19,7 +19,9 @@ gets tagged badly, stays searchable, and is marked for a later re-run.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Sequence
+from urllib.parse import urlparse
 
 from extractor import ContentEnvelope, EnvelopeCache, ExtractionCascade, SignalStrength
 from extractor.envelope import MediaKind, content_hash
@@ -37,6 +39,28 @@ from .schema import Enrichment, EnrichmentMode
 from .store import EnrichmentStore
 
 log = logging.getLogger("enrichment.enricher")
+
+_UUID_ONLY_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I
+)
+_TRASH_SUMMARY_MARKERS = (
+    "javascript is disabled",
+    "verify that you're not a robot",
+    "verify that you are not a robot",
+    "not a robot",
+    "anti-bot verification",
+    "verify you are human",
+    "cf-browser-verification",
+    "enable javascript and cookies",
+    "enable javascript and then reload",
+    "no visible textual content",
+    "contains no extractable text",
+)
+_JUNK_FALLBACK_TITLES = {
+    "just a moment", "just a moment...", "access denied", "attention required!",
+    "are you a robot?", "robot check", "security check", "captcha",
+    "bot verification", "verify you are human", "forbidden", "error",
+}
 
 # Name -> constructor. `ENRICH_PROVIDER` selects and orders these.
 PROVIDER_REGISTRY: dict[str, type[EnrichmentProvider]] = {
@@ -136,6 +160,8 @@ class Enricher:
         )
 
         enrichment, notes = self._run_providers(envelope, chosen, document)
+        enrichment, guard_notes = _sanitize_enrichment(enrichment, envelope, self.config)
+        notes.extend(guard_notes)
         enrichment.source_hash = source
         if budget_note:
             notes.insert(0, budget_note)
@@ -287,6 +313,59 @@ def source_hash(envelope: ContentEnvelope) -> str:
         str(envelope.duration_s or ""),
     ]
     return content_hash("\u241f".join(parts))
+
+
+def _is_trash_summary(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return True
+    if _UUID_ONLY_RE.match(cleaned):
+        return True
+    lowered = cleaned.lower()
+    return any(marker in lowered for marker in _TRASH_SUMMARY_MARKERS)
+
+
+def _domain_label(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower().removeprefix("www.")
+    return host or "web"
+
+
+def _sanitize_enrichment(
+    enrichment: Enrichment, envelope: ContentEnvelope, config: EnrichmentConfig
+) -> tuple[Enrichment, list[str]]:
+    """Prevent anti-bot/CAPTCHA/UUID pages from polluting stored enrichments."""
+    notes: list[str] = []
+    domain = _domain_label(envelope.canonical_url)
+    domain_tag = re.sub(r"[^a-z0-9]+", "-", domain.split(".")[0]).strip("-") or "web"
+
+    if _is_trash_summary(enrichment.summary):
+        raw_title = (envelope.title or "").strip()
+        safe_title = (
+            raw_title
+            if raw_title
+            and raw_title.lower().strip(" .|-") not in _JUNK_FALLBACK_TITLES
+            and not _is_trash_summary(raw_title)
+            else ""
+        )
+        fallback = HeuristicProvider(config).enrich(
+            envelope, EnrichmentMode.HEURISTIC, safe_title or domain
+        )
+        enrichment.summary = safe_title or f"Saved link from {domain}"
+        enrichment.description = ""
+        enrichment.details = []
+        enrichment.category = fallback.category if safe_title else "other"
+        enrichment.content_type = "other"
+        enrichment.tags = fallback.tags or [domain_tag]
+        enrichment.degraded = True
+        notes.append("anti-bot/trash summary suppressed; used safe metadata fallback")
+    elif not enrichment.tags:
+        fallback = HeuristicProvider(config).enrich(
+            envelope, EnrichmentMode.HEURISTIC, f"{enrichment.summary} {envelope.title or ''}"
+        )
+        enrichment.tags = fallback.tags or [domain_tag]
+        notes.append("backfilled missing tags from summary keywords")
+
+    return enrichment, notes
 
 
 def _all_envelopes(cache: EnvelopeCache, limit: int) -> list[ContentEnvelope]:

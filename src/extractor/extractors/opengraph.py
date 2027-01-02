@@ -71,8 +71,9 @@ _JUNK_TITLES = {
     "youtube", "login", "log in", "sign in", "just a moment", "just a moment...",
     "access denied", "attention required!", "are you a robot?", "robot check",
     "security check", "page not found", "error", "forbidden", "captcha",
-    "bot verification", "verify you are human", "one moment, please",
-    "one moment, please...",
+    "bot verification", "verify you are human", "verify you're not a robot",
+    "not a robot", "human verification", "robot verification", "blocked",
+    "one moment, please", "one moment, please...",
 }
 
 _BLOCK_MARKERS = (
@@ -81,9 +82,26 @@ _BLOCK_MARKERS = (
     "captcha-delivery",
     "px-captcha",
     "please enable javascript and cookies",
+    "javascript is disabled",
+    "enable javascript and then reload",
+    "enable javascript to view",
+    "requires javascript to work",
+    "verify that you're not a robot",
+    "verify that you are not a robot",
+    "anti-bot verification",
     "checking if the site connection is secure",
     "you've been blocked by network security",
+    "access to this page has been denied",
+    "awswaf",
+    "aws-waf-token",
+    "challenge.js",
     "or use your developer token",
+)
+
+_META_REFRESH_TAG = re.compile(r"<meta\b[^>]*http-equiv\s*=\s*['\"]?refresh['\"]?[^>]*>", re.I)
+_META_REFRESH_CONTENT = re.compile(
+    r"content\s*=\s*['\"]?\s*(\d+)\s*;\s*url\s*=\s*['\"]?([^'\">\s]+)",
+    re.I,
 )
 
 
@@ -135,6 +153,45 @@ def _looks_blocked(html: str, title: str | None) -> bool:
         return True
     lowered = html.lower()
     return any(marker in lowered for marker in _BLOCK_MARKERS)
+
+
+def _extract_meta_refresh_url(html: str, base_url: str) -> str | None:
+    """Resolve short HTML `<meta http-equiv="refresh">` redirects safely."""
+    from html import unescape as _unescape
+
+    if not html:
+        return None
+    tag_match = _META_REFRESH_TAG.search(html)
+    if not tag_match:
+        return None
+    content_match = _META_REFRESH_CONTENT.search(tag_match.group(0))
+    if not content_match:
+        return None
+    delay = int(content_match.group(1))
+    if delay > 5:
+        return None
+    raw_target = _unescape(content_match.group(2)).strip()
+    if not raw_target:
+        return None
+    resolved = urljoin(base_url, raw_target)
+    if resolved == base_url:
+        return None
+    try:
+        assert_public_url(resolved)
+    except UnsafeUrl:
+        return None
+    return resolved
+
+
+def _looks_empty_shell(meta: dict[str, Any], html: str) -> bool:
+    """Detect HTTP 200 pages that lack both OG description and extracted article prose."""
+    if not html:
+        return True
+    caption = (to_str(meta.get("caption")) or "").strip()
+    if len(caption) >= 40:
+        return False
+    article = (meta.get("article_text") or extract_article_text(html, 400) or "").strip()
+    return len(article) < 80
 
 
 class OpenGraphExtractor(Extractor):
@@ -605,44 +662,72 @@ class OpenGraphExtractor(Extractor):
 
         html = ""
         final_url = target.canonical_url
+        current_url = target.canonical_url
         try:
             client = get_shared_client()
-            response = client.get(
-                target.canonical_url,
-                headers={
-                    "User-Agent": self.config.user_agent,
-                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    "Accept-Language": "en-US,en;q=0.9",
-                },
-                timeout=self.config.http_timeout,
-            )
-            if response.status_code < 400:
+            for hop in range(3):
+                response = client.get(
+                    current_url,
+                    headers={
+                        "User-Agent": self.config.user_agent,
+                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                    timeout=self.config.http_timeout,
+                )
+                if response.status_code >= 400:
+                    break
                 content_type = response.headers.get("content-type", "")
-                if "html" in content_type or "xml" in content_type:
-                    html = response.text[:_MAX_BYTES]
-                    final_url = str(response.url)
+                if "html" not in content_type and "xml" not in content_type:
+                    break
+                html = response.text[:_MAX_BYTES]
+                final_url = str(response.url)
+                # Follow up to 2 HTML meta-refresh hops (e.g. docs.swift.org/swift-book/).
+                refresh_url = _extract_meta_refresh_url(html, final_url) if hop < 2 else None
+                if not refresh_url:
+                    break
+                current_url = refresh_url
+                final_url = refresh_url
+                html = ""
         except Exception:
             pass
 
         meta = parse_meta(html, base_url=final_url) if html else {}
-        blocked = not html or _looks_blocked(html, to_str(meta.get("title")))
+        blocked = (
+            not html
+            or _looks_blocked(html, to_str(meta.get("title")))
+            or _looks_empty_shell(meta, html)
+        )
 
         # Stage 1 anti-bot rescue: Chrome TLS/JA3 impersonation via curl_cffi
         if blocked:
-            html_curl = self._fetch_via_curl_cffi(target.canonical_url)
+            html_curl = self._fetch_via_curl_cffi(final_url)
             if html_curl:
-                meta_curl = parse_meta(html_curl, base_url=target.canonical_url)
-                if not _looks_blocked(html_curl, to_str(meta_curl.get("title"))):
+                refresh_url = _extract_meta_refresh_url(html_curl, final_url)
+                if refresh_url:
+                    refreshed = self._fetch_via_curl_cffi(refresh_url)
+                    if refreshed:
+                        html_curl = refreshed
+                        final_url = refresh_url
+                meta_curl = parse_meta(html_curl, base_url=final_url)
+                if (
+                    not _looks_blocked(html_curl, to_str(meta_curl.get("title")))
+                    and not _looks_empty_shell(meta_curl, html_curl)
+                ):
                     html = html_curl
-                    final_url = target.canonical_url
                     meta = meta_curl
                     blocked = False
 
         # Stage 2 anti-bot rescue: Stealth headless reader proxy with DOM wait selector
         if blocked:
-            reader_data = self._from_reader_proxy(target.canonical_url)
+            reader_data = self._from_reader_proxy(final_url)
             reader_text = (reader_data or {}).get("article_text") or ""
-            if reader_data and reader_text and not _looks_blocked(reader_text, to_str(reader_data.get("title"))):
+            reader_title = to_str((reader_data or {}).get("title"))
+            if (
+                reader_data
+                and reader_text
+                and not _looks_blocked(reader_text, reader_title)
+            ):
                 return {
                     "title": reader_data.get("title"),
                     "caption": reader_data.get("caption"),
@@ -651,13 +736,15 @@ class OpenGraphExtractor(Extractor):
 
         # Stage 3 anti-bot rescue: ZenRows (only runs when all free tiers are blocked)
         if blocked:
-            html_zenrows = self._fetch_via_zenrows(target.canonical_url)
+            html_zenrows = self._fetch_via_zenrows(final_url)
             if html_zenrows:
-                meta_zenrows = parse_meta(html_zenrows, base_url=target.canonical_url)
+                meta_zenrows = parse_meta(html_zenrows, base_url=final_url)
                 has_shreddit_post = "<shreddit-post" in html_zenrows.lower()
-                if has_shreddit_post or not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title"))):
+                if has_shreddit_post or (
+                    not _looks_blocked(html_zenrows, to_str(meta_zenrows.get("title")))
+                    and not _looks_empty_shell(meta_zenrows, html_zenrows)
+                ):
                     html = html_zenrows
-                    final_url = target.canonical_url
                     meta = meta_zenrows
                     blocked = False
 
@@ -683,9 +770,11 @@ class OpenGraphExtractor(Extractor):
         # Fallback to headless reader proxy for pure JavaScript SPAs
         # where the body has no extracted prose or is an empty client mount root.
         if (not article or len(article.strip()) < 80) and _looks_like_spa(html):
-            reader_data = self._from_reader_proxy(target.canonical_url)
-            if reader_data:
-                article = reader_data.get("article_text") or article
+            reader_data = self._from_reader_proxy(final_url)
+            reader_text = (reader_data or {}).get("article_text") or ""
+            reader_title = to_str((reader_data or {}).get("title"))
+            if reader_data and not _looks_blocked(reader_text, reader_title):
+                article = reader_text or article
                 if not fields.get("title") and reader_data.get("title"):
                     fields["title"] = reader_data["title"]
                 if not fields.get("caption") and reader_data.get("caption"):
