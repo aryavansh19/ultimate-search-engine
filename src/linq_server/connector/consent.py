@@ -206,12 +206,16 @@ async def identity(auth, email, code=None, password=None):
     result.raise_for_status()
     session = result.json()
     user = session["user"]
-    # End only the short-lived connector login. Never revoke another device's session.
-    logout = await auth.post(
-        "logout?scope=local",
-        headers={"Authorization": "Bearer " + session["access_token"]},
-    )
-    logout.raise_for_status()
+    # End only the short-lived connector login; never fail sign-in on transient /logout errors.
+    try:
+        logout = await auth.post(
+            "logout?scope=local",
+            headers={"Authorization": "Bearer " + session["access_token"]},
+        )
+        if logout.status_code >= 500:
+            pass
+    except httpx.HTTPError:
+        pass
     if (
         not user.get("email_confirmed_at")
         or user.get("is_anonymous")
@@ -236,6 +240,13 @@ async def connect(request):
     if not flow:
         return expired()
     if request.method == "GET":
+        enabled = bool(await db.fetchval("select coalesce((select enabled from linq_mcp.control), false)"))
+        if not enabled:
+            return page(
+                "Temporarily paused",
+                "<p>LinQ assistant access is temporarily paused for maintenance. Please try again later.</p>",
+                503,
+            )
         premium_ok = True
         if flow["user_id"]:
             premium_ok = bool(await db.fetchval("select linq_mcp.can_use_mcp($1)", flow["user_id"]))
@@ -254,7 +265,10 @@ async def connect(request):
         and flow["email_hash"] is None
         and not flow["user_id"]
     ):
-        if not await allowed(db, keyed(state, "oauth_login"), 60, 60):
+        client_ip = getattr(request.state, "client_ip", None) or (
+            request.client.host if request.client else "unknown"
+        )[:64]
+        if not await allowed(db, keyed(state, f"oauth_login:{client_ip}"), 20, 60) or not await allowed(db, keyed(state, "oauth_login"), 120, 60):
             return page("Too many requests", "<p>Try again later.</p>", 429)
         verifier = secrets.token_urlsafe(48)
         challenge = (
@@ -302,7 +316,7 @@ async def connect(request):
             )
         if action == "send" and flow["email_hash"] is None:
             if not await allowed(db, fingerprint, 1, 60) or not await allowed(
-                db, keyed(state, "mail"), 12, 60
+                db, keyed(state, "mail"), 60, 60
             ):
                 return form(
                     flow, csrf, "Please wait a minute before requesting another code."
@@ -470,12 +484,16 @@ async def connect_callback(request):
         result.raise_for_status()
         session = result.json()
         user = session["user"]
-        # End only the short-lived connector login. Never revoke another device's session.
-        logout = await state.auth.post(
-            "logout?scope=local",
-            headers={"Authorization": "Bearer " + session["access_token"]},
-        )
-        logout.raise_for_status()
+        # End only the short-lived connector login; never fail sign-in on transient /logout errors.
+        try:
+            logout = await state.auth.post(
+                "logout?scope=local",
+                headers={"Authorization": "Bearer " + session["access_token"]},
+            )
+            if logout.status_code >= 500:
+                pass
+        except httpx.HTTPError:
+            pass
     except (httpx.HTTPError, KeyError, ValueError):
         return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
     email = (user.get("email") or "").strip().lower()
