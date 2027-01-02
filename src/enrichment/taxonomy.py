@@ -264,11 +264,28 @@ def normalize_tags(raw_tags: object, limit: int = 15) -> list[str]:
     return list(seen)
 
 
+def _exact_vocab_match(value: object, vocab: tuple[str, ...]) -> str | None:
+    if not value:
+        return None
+    raw = re.sub(r"[_\s]+", "-", str(value).strip().lower()).strip("-")
+    if raw in vocab:
+        return raw
+    compact = raw.replace("-", "")
+    for item in vocab:
+        if item.replace("-", "") == compact:
+            return item
+    return None
+
+
 def coerce_category(value: object) -> str:
+    # Check exact vocabulary before slugify_tag(), which singularizes
+    # plural categories like "sports", "shopping-products", and "humor-memes".
+    exact = _exact_vocab_match(value, CATEGORIES)
+    if exact:
+        return exact
     slug = slugify_tag(str(value)) if value else None
     if slug in CATEGORIES:
         return str(slug)
-    # Accept underscore/space variants the model may emit despite the enum.
     if slug:
         compact = slug.replace("-", "")
         for category in CATEGORIES:
@@ -278,6 +295,9 @@ def coerce_category(value: object) -> str:
 
 
 def coerce_content_type(value: object) -> str:
+    exact = _exact_vocab_match(value, CONTENT_TYPES)
+    if exact:
+        return exact
     slug = slugify_tag(str(value)) if value else None
     if slug in CONTENT_TYPES:
         return str(slug)

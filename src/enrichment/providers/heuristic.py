@@ -101,7 +101,12 @@ _CATEGORY_CUES: dict[str, tuple[str, ...]] = {
         "figma", "interface", "wireframe", "brand", "logo", "palette",
     ),
     "music": ("song", "album", "guitar", "piano", "chord", "beat", "melody", "band"),
-    "sports": ("match", "goal", "team", "player", "league", "score", "tournament"),
+    "sports": (
+        "match", "goal", "team", "player", "league", "score", "tournament",
+        "cricket", "odi", "ipl", "smat", "wicket", "innings", "runs", "batsman",
+        "bowler", "nfl", "nba", "wnba", "football", "soccer", "tennis", "f1",
+        "world cup", "highlights",
+    ),
     "gaming": ("game", "gaming", "level", "player", "console", "boss", "speedrun"),
     "science": (
         "research", "study", "experiment", "hypothesis", "physics", "chemistry",
