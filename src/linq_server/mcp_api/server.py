@@ -152,8 +152,8 @@ class Gateway:
             window.popleft()
         if (
             len(window) >= 60
-            or self.active.get(principal.grant, 0) >= 2
-            or self.active_subject.get(principal.subject, 0) >= 2
+            or self.active.get(principal.grant, 0) >= 4
+            or self.active_subject.get(principal.subject, 0) >= 4
         ):
             return False
         window.append(now)

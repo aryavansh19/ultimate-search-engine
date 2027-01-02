@@ -101,7 +101,7 @@ def build(conf, origin, auth_transport=None):
         async with AsyncExitStack() as stack:
             options = {
                 "min_size": 1,
-                "max_size": 3,
+                "max_size": 8,
                 "statement_cache_size": 0,
                 "timeout": 6,
                 "command_timeout": 3,
@@ -263,16 +263,31 @@ def build(conf, origin, auth_transport=None):
         path = request.url.path
         if path != "/health" and request.headers.getlist("host") != [host]:
             return Response(status_code=403)
+        forwarded = request.headers.get("x-forwarded-for", "")
+        forwarded_parts = [p.strip() for p in forwarded.split(",") if p.strip()]
+        client_ip = (
+            forwarded_parts[-1]
+            if forwarded_parts
+            else (request.client.host if request.client else "unknown")
+        )[:64]
+        request.state.client_ip = client_ip
         if path == "/register" and request.method == "POST":
+            from collections import deque
             now_mono = time.monotonic()
-            reg_hits = getattr(app.state, "register_hits", None)
-            if reg_hits is None:
-                from collections import deque
-                reg_hits = deque()
-                app.state.register_hits = reg_hits
+            reg_buckets = getattr(app.state, "register_buckets", None)
+            if reg_buckets is None:
+                reg_buckets = {}
+                app.state.register_buckets = reg_buckets
+            if len(reg_buckets) > 1024:
+                stale_ips = [k for k, q in reg_buckets.items() if not q or now_mono - q[-1] >= 60]
+                for k in stale_ips:
+                    reg_buckets.pop(k, None)
+                while len(reg_buckets) > 1024:
+                    reg_buckets.pop(next(iter(reg_buckets)), None)
+            reg_hits = reg_buckets.setdefault(client_ip, deque())
             while reg_hits and now_mono - reg_hits[0] >= 60:
                 reg_hits.popleft()
-            if len(reg_hits) >= 60:
+            if len(reg_hits) >= 30:
                 return Response(status_code=429, headers={"Retry-After": "60"})
             reg_hits.append(now_mono)
         if path in {"/authorize", "/connect", "/connect/callback", "/token", "/revoke"}:
@@ -312,15 +327,18 @@ def build(conf, origin, auth_transport=None):
                 return JSONResponse({"error": "invalid_request"}, 400)
             if path in {"/token", "/revoke"}:
                 if not await allowed(
-                    app.state.writer, keyed(app.state, "oauth_token"), 240, 60
+                    app.state.writer, keyed(app.state, f"oauth_token:{client_ip}"), 60, 60
+                ) or not await allowed(
+                    app.state.writer, keyed(app.state, "oauth_token"), 600, 60
                 ):
                     return Response(status_code=429, headers={"Retry-After": "60"})
             if path == "/authorize" or (
                 path == "/connect" and request.method == "POST"
             ):
-                # A global ceiling also protects the database when peers share a proxy.
                 if not await allowed(
-                    app.state.writer, keyed(app.state, "oauth"), 240, 60
+                    app.state.writer, keyed(app.state, f"oauth:{client_ip}"), 60, 60
+                ) or not await allowed(
+                    app.state.writer, keyed(app.state, "oauth"), 600, 60
                 ):
                     return Response(status_code=429, headers={"Retry-After": "60"})
                 if app.state.cleanup <= time.monotonic():

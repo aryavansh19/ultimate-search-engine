@@ -233,7 +233,8 @@ class Provider:
                    access_expiry=least(expires_at,now()+interval '10 minutes')
                where refresh_hash=$3 and client_id=$4 and revoked_at is null and expires_at>now()
                  and permission='library.read' and consent_version in ('library-v1','private-v2')
-                 and (select enabled from linq_mcp.control) returning expires_at""",
+                 and (select enabled from linq_mcp.control)
+                 and linq_mcp.can_use_mcp(user_id) returning expires_at""",
             digest(access),
             digest(refresh),
             digest(refresh_token.token),
