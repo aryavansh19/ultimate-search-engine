@@ -299,19 +299,22 @@ class GeminiProvider(EnrichmentProvider):
         return duration
 
     def preflight_cost(self, envelope: ContentEnvelope) -> float:
-        """Predicted cost of a media call, before committing to it.
+        """Predicted worst-case cost of a media call across primary and fallback models.
 
-        Uses the clipped length rather than the raw duration, so the prediction matches
-        what is actually sent -- and stays meaningful when duration is unknown.
+        Uses the clipped length and worst-case output token budget so a fallback from
+        flash-lite to a pricier model cannot silently bypass max_cost_per_item_usd.
         """
         input_tokens = estimate_video_tokens(
             self.analyzed_seconds(envelope),
             high_resolution=self.config.high_resolution,
         )
-        model = self.config.media_model
-        if not is_priced(model):
-            model = self.config.media_fallback_model or model
-        return estimate_cost(model, input_tokens, 500)
+        candidates = [self.config.media_model]
+        if self.config.media_fallback_model:
+            candidates.append(self.config.media_fallback_model)
+        priced = [m for m in candidates if is_priced(m)]
+        if not priced:
+            return estimate_cost(self.config.media_model, input_tokens, 4096)
+        return max(estimate_cost(m, input_tokens, 4096) for m in priced)
 
     # -------------------------------------------------------------------- requests
     def _request_body(self, parts: list[dict[str, Any]], mode: EnrichmentMode) -> dict:

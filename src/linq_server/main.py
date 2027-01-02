@@ -18,6 +18,8 @@ inline would block the event loop and make one slow video upload freeze every ot
 
 from __future__ import annotations
 
+import httpx
+import jwt
 import logging
 import os
 import time
@@ -178,6 +180,50 @@ def _validate_service_issuer(raw_issuer: str) -> str:
     return normalized
 
 
+def _require_premium_for_caller(caller: Caller, http: Request) -> None:
+    """Verify entitlement server-side before running paid media/classification routes.
+
+    Users outside testers_only rollout (enforced=false) stay unrestricted so existing
+    non-tester traffic is never disrupted.
+    """
+    if caller.kind != "supabase":
+        return
+    if not caller.user_id or not caller.issuer:
+        raise HTTPException(status_code=403, detail="Verified account required.")
+    token = policy._bearer(http) or http.headers.get("x-access-token") or ""
+    if not token:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    try:
+        catalog = SupabaseCollectionCatalog.from_env(policy.supabase.supabase_urls)
+        project = next(
+            (url for url in catalog.project_keys if caller.issuer == f"{url}/auth/v1"),
+            None,
+        )
+        if not project:
+            raise HTTPException(status_code=503, detail="Entitlement verification unavailable.")
+        key = catalog.project_keys[project].strip()
+        if not key.startswith("sb_publishable_"):
+            claims = jwt.decode(key, options={"verify_signature": False})
+            if claims.get("role") != "anon":
+                raise HTTPException(status_code=503, detail="Entitlement verification unavailable.")
+        with httpx.Client(timeout=8.0, follow_redirects=False) as client:
+            resp = client.post(
+                f"{project}/rest/v1/rpc/get_my_subscription_status",
+                headers={"apikey": key, "Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={},
+            )
+            resp.raise_for_status()
+            state = resp.json()
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=503, detail="Entitlement verification unavailable.")
+    enforced = bool(state.get("enforced", True)) if isinstance(state, dict) else True
+    tier = str(state.get("tier", "free")) if isinstance(state, dict) else "free"
+    if enforced and tier != "premium":
+        raise HTTPException(status_code=403, detail="LinQ Premium required for this feature.")
+
+
 @app.post("/v1/analyze", response_model=AnalyzeResponse)
 async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
     """Extract a link, understand it with Gemini, and return vectors for it.
@@ -194,6 +240,15 @@ async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
             status_code=403,
             detail="Collection suggestions require a verified Supabase user and project.",
         )
+    suggest_collection_allowed = request.suggest_collection
+    if caller.kind == "supabase" and (request.force_media or request.suggest_collection):
+        try:
+            await run_in_threadpool(_require_premium_for_caller, caller, http)
+        except HTTPException as exc:
+            if exc.status_code == 503 and not request.force_media and request.suggest_collection:
+                suggest_collection_allowed = False
+            else:
+                raise
     if caller.kind == "shared" and ((request.user_id is not None) != bool(request.issuer)):
         raise HTTPException(
             status_code=400,
@@ -227,7 +282,11 @@ async def analyze(request: AnalyzeRequest, http: Request) -> AnalyzeResponse:
 
     def run_analysis() -> AnalyzeResponse:
         result = svc.analyze(request, trace_id=trace_id)
-        if request.suggest_collection:
+        if request.suggest_collection and not suggest_collection_allowed:
+            result.collection_suggestion = CollectionSuggestion(
+                status="unavailable", reason="entitlement_check_unavailable"
+            )
+        elif request.suggest_collection:
             try:
                 catalog = SupabaseCollectionCatalog.from_env(policy.supabase.supabase_urls)
                 token = policy._bearer(http) or http.headers.get("x-access-token") or ""
@@ -335,6 +394,7 @@ async def classify_collection(
             status_code=403,
             detail="Collection classification requires a verified Supabase user and project.",
         )
+    await run_in_threadpool(_require_premium_for_caller, caller, http)
     policy.charge(caller, bucket="classify", limit=policy.classify_per_hour)
     svc = _service()
     controlled = is_controlled_routing_enabled(caller, request.routing_version)
@@ -464,19 +524,10 @@ async def consolidate_collection_topics(
             status_code=403,
             detail="Topic consolidation requires the shared service token.",
         )
-    normalized_issuer = request.issuer.strip().rstrip("/").lower()
-    if policy.supabase.supabase_urls:
-        allowed_issuers = {
-            item.lower()
-            for u in policy.supabase.supabase_urls
-            for item in (u.rstrip("/"), f"{u.rstrip('/')}/auth/v1")
-        }
-        if normalized_issuer not in allowed_issuers:
-            raise HTTPException(status_code=403, detail="Unrecognized issuer for consolidation request.")
     target = Caller(
         user_id=str(request.user_id),
         kind="supabase",
-        issuer=normalized_issuer,
+        issuer=_validate_service_issuer(request.issuer),
     )
     policy.charge(target, bucket="classify_batch", limit=max(20, policy.classify_per_hour // 2))
     svc = _service()
@@ -503,6 +554,7 @@ async def embed(request: EmbedRequest, http: Request) -> EmbedResponse:
     """
     trace_id = getattr(http.state, "trace_id", "unknown")
     caller = policy.identify(http)
+    policy.charge(caller, bucket="embed", limit=180)
     svc = _service()
     log.info(
         "[search-pipeline:%s] embed request caller=%s kind=%s texts=%s",

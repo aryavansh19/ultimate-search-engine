@@ -31,21 +31,21 @@ class AnalyzeRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    url: str = Field(min_length=4)
+    url: str = Field(min_length=4, max_length=2048)
 
-    title: str | None = None
-    caption: str | None = None
-    description: str | None = None
-    author: str | None = None
-    keywords: list[str] = Field(default_factory=list)
-    thumbnail_url: str | None = None
-    media_url: str | None = None
-    duration_s: float | None = None
+    title: str | None = Field(default=None, max_length=512)
+    caption: str | None = Field(default=None, max_length=10_000)
+    description: str | None = Field(default=None, max_length=10_000)
+    author: str | None = Field(default=None, max_length=256)
+    keywords: list[str] = Field(default_factory=list, max_length=30)
+    thumbnail_url: str | None = Field(default=None, max_length=2048)
+    media_url: str | None = Field(default=None, max_length=2048)
+    duration_s: float | None = Field(default=None, ge=0.0, le=86_400.0)
 
     # Full rendered DOM or plain innerText from a session-bearing WKWebView.
     # Passing on-device extracted text beats every server-side scraper and bypasses Cloudflare/CAPTCHAs.
-    html: str | None = None
-    article_text: str | None = None
+    html: str | None = Field(default=None, max_length=200_000)
+    article_text: str | None = Field(default=None, max_length=100_000)
 
     force_media: bool = Field(
         default=False,
@@ -287,8 +287,13 @@ class ClassifyCollectionServiceRequest(ClassifyCollectionRequest):
 class EmbedRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
-    texts: list[str] = Field(min_length=1)
+    texts: list[str] = Field(min_length=1, max_length=64)
     kind: Literal["passage", "query"] = "passage"
+
+    @field_validator("texts")
+    @classmethod
+    def _cap_text_lengths(cls, values: list[str]) -> list[str]:
+        return [v[:4000] if len(v) > 4000 else v for v in values]
 
 
 class EmbedResponse(BaseModel):

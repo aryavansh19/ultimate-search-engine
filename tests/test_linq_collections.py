@@ -261,7 +261,7 @@ class EndpointTests(unittest.TestCase):
 
     def test_opt_in_looks_up_verified_user_and_returns_choice(self):
         choices = [ExistingCollection(UUID(COLLECTION), "Travel")]
-        with patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "SupabaseCollectionCatalog") as catalog, patch.object(GeminiCollectionSelector, "_generate", return_value=("test", model_response(COLLECTION))):
+        with patch.object(main, "_require_premium_for_caller"), patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "SupabaseCollectionCatalog") as catalog, patch.object(GeminiCollectionSelector, "_generate", return_value=("test", model_response(COLLECTION))):
             catalog.from_env.return_value.fetch.return_value = choices
             response = self.client.post("/v1/analyze", json={"url": "https://example.com", "suggest_collection": True, "user_id": OTHER_OWNER, "collections": [{"id": SECOND_COLLECTION}]})
             catalog.from_env.return_value.fetch.assert_called_once_with(CALLER, "private-user-jwt")
@@ -269,13 +269,32 @@ class EndpointTests(unittest.TestCase):
         self.assertEqual(response.json()["collection_suggestion"]["collection_id"], COLLECTION)
 
     def test_lookup_failure_keeps_successful_summary(self):
-        with patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "SupabaseCollectionCatalog") as catalog:
+        with patch.object(main, "_require_premium_for_caller"), patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "SupabaseCollectionCatalog") as catalog:
             catalog.from_env.side_effect = CollectionLookupError("private failure")
             response = self.client.post("/v1/analyze", json={"url": "https://example.com", "suggest_collection": True})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["summary"], analysis().summary)
         self.assertEqual(response.json()["collection_suggestion"]["status"], "unavailable")
         self.assertNotIn("private failure", response.text)
+
+    def test_free_user_blocked_from_force_media_and_classify(self):
+        from fastapi import HTTPException
+        with patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "_require_premium_for_caller", side_effect=HTTPException(status_code=403, detail="LinQ Premium required for this feature.")):
+            media_res = self.client.post("/v1/analyze", json={"url": "https://example.com/v", "force_media": True})
+            cls_res = self.client.post("/v1/classify-collection", json={"url": "https://example.com/a", "title": "A"})
+        self.assertEqual(media_res.status_code, 403)
+        self.assertEqual(cls_res.status_code, 403)
+        self.service.analyze.assert_not_called()
+
+    def test_suggest_collection_degrades_on_entitlement_503(self):
+        from fastapi import HTTPException
+        with patch.object(main, "policy", self.policy), patch.object(main, "service", self.service), patch.object(main, "_require_premium_for_caller", side_effect=HTTPException(status_code=503, detail="Entitlement verification unavailable.")):
+            res = self.client.post("/v1/analyze", json={"url": "https://example.com/a", "suggest_collection": True})
+            media_res = self.client.post("/v1/analyze", json={"url": "https://example.com/v", "force_media": True})
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["collection_suggestion"]["status"], "unavailable")
+        self.assertEqual(res.json()["collection_suggestion"]["reason"], "entitlement_check_unavailable")
+        self.assertEqual(media_res.status_code, 503)
 
     def test_shared_credentials_cannot_request_personal_collections(self):
         self.policy.identify.return_value = Caller(user_id=None, kind="shared")
@@ -581,6 +600,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         self.policy.identify.return_value = CALLER
         choices = [ExistingCollection(UUID(COLLECTION), "Travel")]
         with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": ""}, clear=False), \
+             patch.object(main, "_require_premium_for_caller"), \
              patch.object(main, "policy", self.policy), \
              patch.object(main, "service", self.service), \
              patch.object(main, "SupabaseCollectionCatalog") as catalog, \
@@ -597,6 +617,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
         v2_gen.assert_not_called()
 
         with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "legacy", "LINQ_CLUSTERING_ALLOWLIST_USERS": OWNER}, clear=False), \
+             patch.object(main, "_require_premium_for_caller"), \
              patch.object(main, "policy", self.policy), \
              patch.object(main, "service", self.service), \
              patch.object(main, "SupabaseCollectionCatalog") as catalog, \
@@ -613,6 +634,7 @@ class ClassifyEndpointAndIsolationTests(unittest.TestCase):
 
     def test_lookup_failure_and_cross_user_isolation(self):
         with patch.dict(os.environ, {"LINQ_COLLECTION_ROUTING_MODE": "controlled"}, clear=False), \
+             patch.object(main, "_require_premium_for_caller"), \
              patch.object(main, "policy", self.policy), \
              patch.object(main, "service", self.service), \
              patch.object(main, "SupabaseCollectionCatalog") as catalog:
