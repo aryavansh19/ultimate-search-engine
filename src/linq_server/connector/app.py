@@ -101,7 +101,7 @@ def build(conf, origin, auth_transport=None):
         async with AsyncExitStack() as stack:
             options = {
                 "min_size": 1,
-                "max_size": 6,
+                "max_size": 8,
                 "statement_cache_size": 0,
                 "timeout": 6,
                 "command_timeout": 3,
@@ -264,9 +264,10 @@ def build(conf, origin, auth_transport=None):
         if path != "/health" and request.headers.getlist("host") != [host]:
             return Response(status_code=403)
         forwarded = request.headers.get("x-forwarded-for", "")
+        forwarded_parts = [p.strip() for p in forwarded.split(",") if p.strip()]
         client_ip = (
-            forwarded.split(",")[-1].strip()
-            if forwarded.strip()
+            forwarded_parts[-1]
+            if forwarded_parts
             else (request.client.host if request.client else "unknown")
         )[:64]
         request.state.client_ip = client_ip

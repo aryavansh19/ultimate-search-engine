@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import html
+import logging
 import re
 import secrets
 from urllib.parse import urlencode
@@ -16,6 +17,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from .provider import CLIENTS, callback_for, digest
 
+log = logging.getLogger("linq.connector.consent")
 COOKIE = "__Host-linq-flow"
 
 
@@ -212,10 +214,10 @@ async def identity(auth, email, code=None, password=None):
             "logout?scope=local",
             headers={"Authorization": "Bearer " + session["access_token"]},
         )
-        if logout.status_code >= 500:
-            pass
-    except httpx.HTTPError:
-        pass
+        if logout.status_code >= 400:
+            log.warning("connector temporary session logout returned status=%s", logout.status_code)
+    except httpx.HTTPError as exc:
+        log.warning("connector temporary session logout failed: %s", type(exc).__name__)
     if (
         not user.get("email_confirmed_at")
         or user.get("is_anonymous")
@@ -239,8 +241,8 @@ async def connect(request):
     )
     if not flow:
         return expired()
+    enabled = bool(await db.fetchval("select coalesce((select enabled from linq_mcp.control), false)"))
     if request.method == "GET":
-        enabled = bool(await db.fetchval("select coalesce((select enabled from linq_mcp.control), false)"))
         if not enabled:
             return page(
                 "Temporarily paused",
@@ -260,6 +262,12 @@ async def connect(request):
     if action == "cancel":
         await db.execute("delete from linq_mcp.pending where handle=$1", key)
         return finish(flow, error="access_denied")
+    if not enabled:
+        return page(
+            "Temporarily paused",
+            "<p>LinQ assistant access is temporarily paused for maintenance. Please try again later.</p>",
+            503,
+        )
     if (
         action in ("google", "apple")
         and flow["email_hash"] is None
@@ -315,8 +323,13 @@ async def connect(request):
                 password_mode=action == "password",
             )
         if action == "send" and flow["email_hash"] is None:
-            if not await allowed(db, fingerprint, 1, 60) or not await allowed(
-                db, keyed(state, "mail"), 60, 60
+            client_ip = getattr(request.state, "client_ip", None) or (
+                request.client.host if request.client else "unknown"
+            )[:64]
+            if (
+                not await allowed(db, fingerprint, 1, 60)
+                or not await allowed(db, keyed(state, f"mail:{client_ip}"), 5, 60)
+                or not await allowed(db, keyed(state, "mail"), 15, 60)
             ):
                 return form(
                     flow, csrf, "Please wait a minute before requesting another code."
@@ -490,10 +503,10 @@ async def connect_callback(request):
                 "logout?scope=local",
                 headers={"Authorization": "Bearer " + session["access_token"]},
             )
-            if logout.status_code >= 500:
-                pass
-        except httpx.HTTPError:
-            pass
+            if logout.status_code >= 400:
+                log.warning("connector oauth logout returned status=%s", logout.status_code)
+        except httpx.HTTPError as exc:
+            log.warning("connector oauth logout failed: %s", type(exc).__name__)
     except (httpx.HTTPError, KeyError, ValueError):
         return page("Sign-in unavailable", "<p>Start again in a few minutes.</p>", 503)
     email = (user.get("email") or "").strip().lower()
