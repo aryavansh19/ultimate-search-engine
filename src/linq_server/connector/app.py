@@ -225,9 +225,12 @@ def build(conf, origin, auth_transport=None):
 
     @app.get("/mcp/.well-known/glama.json")
     async def glama_claim():
+        token = os.environ.get("GLAMA_CLAIM_TOKEN", "").strip()
+        if not token:
+            return Response(status_code=404)
         return {
             "$schema": "https://glama.ai/mcp/schemas/connector.json",
-            "claim": os.environ.get("GLAMA_CLAIM_TOKEN", "REPLACE_WITH_GLAMA_CLAIM_TOKEN"),
+            "claim": token,
         }
 
     @app.api_route("/health", methods=["GET", "HEAD"])
@@ -260,6 +263,18 @@ def build(conf, origin, auth_transport=None):
         path = request.url.path
         if path != "/health" and request.headers.getlist("host") != [host]:
             return Response(status_code=403)
+        if path == "/register" and request.method == "POST":
+            now_mono = time.monotonic()
+            reg_hits = getattr(app.state, "register_hits", None)
+            if reg_hits is None:
+                from collections import deque
+                reg_hits = deque()
+                app.state.register_hits = reg_hits
+            while reg_hits and now_mono - reg_hits[0] >= 60:
+                reg_hits.popleft()
+            if len(reg_hits) >= 60:
+                return Response(status_code=429, headers={"Retry-After": "60"})
+            reg_hits.append(now_mono)
         if path in {"/authorize", "/connect", "/connect/callback", "/token", "/revoke"}:
             values = request.query_params
             if len(request.url.query) > 8192 or any(
@@ -268,7 +283,7 @@ def build(conf, origin, auth_transport=None):
                 return Response(status_code=400)
             if request.method == "POST":
                 if (
-                    request.headers.get("content-type", "").split(";")[0]
+                    request.headers.get("content-type", "").split(";")[0].strip().lower()
                     != "application/x-www-form-urlencoded"
                 ):
                     return Response(status_code=415)
@@ -295,6 +310,11 @@ def build(conf, origin, auth_transport=None):
                 return JSONResponse({"error": "invalid_target"}, 400)
             if path == "/authorize" and values.get("code_challenge_method") != "S256":
                 return JSONResponse({"error": "invalid_request"}, 400)
+            if path in {"/token", "/revoke"}:
+                if not await allowed(
+                    app.state.writer, keyed(app.state, "oauth_token"), 240, 60
+                ):
+                    return Response(status_code=429, headers={"Retry-After": "60"})
             if path == "/authorize" or (
                 path == "/connect" and request.method == "POST"
             ):

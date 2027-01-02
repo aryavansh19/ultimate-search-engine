@@ -140,6 +140,7 @@ class Gateway:
         self.manager = manager
         self.windows = OrderedDict()
         self.active = {}
+        self.active_subject = {}
 
     def admit(self, principal):
         now = time.monotonic()
@@ -149,7 +150,11 @@ class Gateway:
             self.windows.popitem(last=False)
         while window and now - window[0] >= 60:
             window.popleft()
-        if len(window) >= 60 or self.active.get(principal.grant, 0) >= 2:
+        if (
+            len(window) >= 60
+            or self.active.get(principal.grant, 0) >= 2
+            or self.active_subject.get(principal.subject, 0) >= 2
+        ):
             return False
         window.append(now)
         return True
@@ -192,13 +197,18 @@ class Gateway:
 
         scope["linq_principal"] = principal
         grant = principal.grant
+        subject = principal.subject
         self.active[grant] = self.active.get(grant, 0) + 1
+        self.active_subject[subject] = self.active_subject.get(subject, 0) + 1
         try:
             await self.manager.handle_request(scope, receive, no_store)
         finally:
             self.active[grant] -= 1
             if self.active[grant] == 0:
                 del self.active[grant]
+            self.active_subject[subject] -= 1
+            if self.active_subject[subject] == 0:
+                del self.active_subject[subject]
 
 
 @asynccontextmanager

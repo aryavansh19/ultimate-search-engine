@@ -232,6 +232,7 @@ class Provider:
             """update linq_mcp.grants set access_hash=$1,refresh_hash=$2,
                    access_expiry=least(expires_at,now()+interval '10 minutes')
                where refresh_hash=$3 and client_id=$4 and revoked_at is null and expires_at>now()
+                 and permission='library.read' and consent_version in ('library-v1','private-v2')
                  and (select enabled from linq_mcp.control) returning expires_at""",
             digest(access),
             digest(refresh),
